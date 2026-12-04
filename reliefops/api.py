@@ -13,7 +13,7 @@ app=FastAPI(title='ReliefOps AI',version='0.1.0')
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['GET','POST'],allow_headers=['Content-Type'])
 def state():return Service().snapshot()
 @app.get('/api/health')
-def health():return {'status':'ok','model':'openai/gpt-oss-120b','key_configured':bool(os.getenv('GROQ_API_KEY'))}
+def health():return {'status':'ok','model':'openai/gpt-oss-120b','key_configured':bool(os.getenv('GROQ_API_KEY')),'chat_sessions':True}
 @app.get('/api/state')
 def get_state():return state()
 @app.post('/api/messages')

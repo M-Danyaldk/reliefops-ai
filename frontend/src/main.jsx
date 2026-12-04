@@ -287,6 +287,7 @@ function App(){
   const focusNextPage=useRef(false);
   const focusPanelOnOpen=useRef(false);
   const busy=Boolean(submission&&!submission.error);
+  const chatBackendReady=health?.chat_sessions===true;
 
   const refresh=async()=>{
     if(running.current)return;
@@ -377,6 +378,11 @@ function App(){
 
   async function submit(body){
     if(running.current)return;
+    if(chatId&&!chatBackendReady){
+      openPanel();
+      setErr('Restart the backend to send messages in this chat.');
+      return;
+    }
     running.current=true;
     revision.current++;
     const isText=typeof body==='string';
@@ -494,9 +500,10 @@ function App(){
           latest={latest} messages={recent} history={chatMessages.slice(-30).reverse()}
           changes={latest?.id===s?.latest_run?.id?s?.changes||[]:[]} plan={p}
           submission={submission} elapsed={elapsed} onNavigate={navigate} onClose={closePanel}
-          onNewChat={startChat} canStartChat={Boolean(s)&&!busy} headingRef={panelHeading}
+          onNewChat={startChat} canStartChat={chatBackendReady&&!busy} headingRef={panelHeading}
         >
           <form className="composer" onSubmit={e=>{e.preventDefault();if(text.trim())submit(text)}}>
+            {health&&!chatBackendReady&&<small role="status">Restart the backend to use New chat.</small>}
             <label htmlFor="incoming">Original message</label>
             <textarea ref={composer} id="incoming" placeholder="Paste a new message or the original pack..." value={text} onChange={e=>setText(e.target.value)} disabled={busy}/>
             <div>

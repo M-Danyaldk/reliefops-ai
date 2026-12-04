@@ -231,7 +231,8 @@ def test_api_endpoints(tmp_path,monkeypatch):
     from reliefops import api
     service=DocumentedService(tmp_path/'api.sqlite3',FixtureExtractor(base_claims()));monkeypatch.setattr(api,'Service',lambda:service);monkeypatch.setenv('RELIEFOPS_OUTPUT',str(tmp_path/'exports'))
     with TestClient(api.app) as client:
-        assert client.get('/api/health').status_code==200
+        health=client.get('/api/health')
+        assert health.status_code==200 and health.json()['chat_sessions'] is True
         assert client.get('/api/plan').json() is None
         response=client.post('/api/messages',files={'file':('synthetic.txt',b'Synthetic API input','text/plain')});assert response.status_code==200,response.text
         assert response.json()['plan']['status']=='valid'
