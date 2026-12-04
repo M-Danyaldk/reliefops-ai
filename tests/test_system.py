@@ -95,7 +95,30 @@ def test_unknown_not_certified(ready):
     service,s=ready;service.extractor=FixtureExtractor([fact('food','operation:main','unknown',None,kind='unknown')]);new=service.ingest('Synthetic unsupported rule');assert new['plan']['status']=='needs_review';assert new['last_valid']['version']==1
 
 def test_exports(ready,tmp_path):
-    _,s=ready;assert 'CALL 1' in text_report(s);assert 'RUN TOKEN TOTAL' in text_report(s);assert report(s)['total_usage']['unreported_calls']==1;pdf=pdf_report(s);assert pdf.startswith(b'%PDF');(tmp_path/'report.pdf').write_bytes(pdf)
+    service, snapshot = ready
+    service.extractor = FixtureExtractor([fact(
+        'food', 'operation:main', 'ration_price_per_kg', 125, True, effective_from='2030-08-12',
+    )])
+    snapshot = service.ingest('Synthetic export price update')
+    structured = report(snapshot)
+    exported_text = text_report(snapshot)
+
+    assert structured['plan'] == snapshot['plan']
+    assert structured['runs'] == snapshot['runs']
+    assert structured['total_usage']['unreported_calls'] == 2
+    for title in ('SHELTER', 'FOOD', 'TRANSPORT', 'MEDICAL', 'BUDGET', 'SHIFTS'):
+        assert f'\n{title}\n' in exported_text
+    assert 'Planned ration cost (PKR): 9,200.00' in exported_text
+    assert 'Price (PKR/kg): 125.00' in exported_text
+    assert 'CALL 1' in exported_text and 'CALL 2' in exported_text
+    assert 'RUN TOKEN TOTAL' in exported_text
+    assert 'Synthetic export price update' in exported_text
+    assert 'Synthetic test fixture' in exported_text
+    assert '"areas":' not in exported_text and '"claims":' not in exported_text
+
+    pdf = pdf_report(snapshot)
+    assert pdf.startswith(b'%PDF')
+    (tmp_path/'report.pdf').write_bytes(pdf)
 
 def test_duplicate(ready):
     service,s=ready;new=service.ingest('Synthetic test pack, not a judging input.');assert new['latest_run']['status']=='duplicate';assert new['latest_run']['calls']==[]
@@ -173,9 +196,19 @@ def test_api_endpoints(tmp_path,monkeypatch):
         assert response.json()['plan']['status']=='valid'
         for path in ('plan/shelter','plan/food','plan/transport','plan/medical','plan/budget','plan/shifts','plans/history','messages','trace','changes','runs/1'):
             assert client.get('/api/'+path).status_code==200,path
-        for f in ('json','txt','pdf'):
-            r=client.get('/api/export?format='+f);assert r.status_code==200;assert 'attachment' in r.headers['content-disposition']
-        assert client.get('/api/export?format=pdf').content.startswith(b'%PDF')
+        def unexpected_extraction(*args, **kwargs):
+            pytest.fail('Report export must not call the extractor')
+
+        monkeypatch.setattr(service.extractor, 'extract', unexpected_extraction)
+        downloads = {}
+        for extension in ('json', 'txt', 'pdf'):
+            download = client.get('/api/export', params={'format': extension})
+            assert download.status_code == 200
+            assert download.headers['content-disposition'] == f'attachment; filename="reliefops-v1.{extension}"'
+            downloads[extension] = download
+        assert downloads['json'].json()['plan'] == response.json()['plan']
+        assert 'Planned ration cost (PKR): 8,000.00' in downloads['txt'].text
+        assert downloads['pdf'].content.startswith(b'%PDF')
 
 def test_release_date_and_no_cross_pool(ready):
     service,s=ready;service.extractor=FixtureExtractor([fact('budget','fund:food','releases',[{'date':'2030-08-14','amount':20000}])]);new=service.ingest('Synthetic future release');assert new['plan']['status']!='valid';assert all(x['cost']==0 for x in new['plan']['areas']['food'] if x['day']<'2030-08-14');assert not any(x['area']=='food' and x['fund']!='fund:food' and x['spent'] for x in new['plan']['areas']['budget'])

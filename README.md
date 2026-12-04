@@ -176,10 +176,14 @@ This is a substantial end-to-end implementation, not a guarantee that every unse
 3. The initial sample may be under-specified for medical cargo weights or safe cold-chain access. The system exposes those gaps instead of fabricating a transfer, weights or equipment. Ask the help desk how the judging expects those cases represented.
 4. Full run deadlines are budgeted cooperatively (model request timeout, retry cap and solver limits), not an OS-level process kill. Verify actual speed with your account and judge pack.
 5. The UI uses shadcn-style local primitives rather than a downloaded shadcn registry, and shows elapsed time during a request; token counts become visible when the transaction completes. No background agent, fake progress or hidden model calls.
-6. The PDF uses paginated text-based sections and a trace appendix; TXT/JSON retain full raw source and detailed records. The local development server is intentionally unauthenticated and should not be exposed publicly.
+6. The local development server is intentionally unauthenticated and should not be exposed publicly.
 7. Organizer bonus eligibility for GPT-OSS 120B is unconfirmed. Confirm the rule at the help desk.
 
 Run the live Groq smoke test, verify CP-SAT, build and open the frontend, inspect a full trace and confirm required outputs before committing to a judged submission.
+
+## Fixing list
+
+- [x] Format report exports. TXT presents calculations, decisions and the complete model trace. PDF adds paginated tables for all six planning areas and donor fund breakdowns. JSON keeps the structured snapshot. All three use saved data without calling the model.
 
 ## Submission
 
