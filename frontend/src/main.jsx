@@ -2,12 +2,69 @@ import React,{useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {LayoutDashboard,Tent,Utensils,Truck,HeartPulse,Wallet,Users,MessagesSquare,Activity,FileDown,Upload,PanelRightOpen,PanelRightClose,Sun,Moon,Menu,X,Send,ShieldCheck,AlertTriangle,Clock3,ChevronRight,ChevronDown,RefreshCw,FileText,CheckCircle2,Search,ArrowUpRight,Database,Radio,Info,MapPin,Package,ExternalLink} from 'lucide-react';
 import {ResponsiveContainer,BarChart,Bar,CartesianGrid,XAxis,YAxis,Tooltip,Legend} from 'recharts';
+import {MessageSquarePlus} from 'lucide-react';
 import {Card,Button,Badge,cn} from './components/ui/primitives';
 import './style.css';
 const NAV=[['overview','Overview',LayoutDashboard],['shelter','Shelter',Tent],['food','Food & rations',Utensils],['transport','Transport',Truck],['medical','Medical',HeartPulse],['budget','Budget',Wallet],['shifts','Volunteer shifts',Users],['messages','Messages',MessagesSquare],['trace','AI trace',Activity],['reports','Reports',FileDown]];
 const DESC={overview:'Monitor the relief operation, resource allocation and current constraints.',shelter:'Camp capacity, family allocation and separate protected sections.',food:'Five-day ration demand, allocation, cost and shortages.',transport:'Vehicle assignments, payloads, access restrictions and cold-chain checks.',medical:'Medicine allocation and doctor coverage for each day.',budget:'Restricted donor pools, spending and release schedules.',shifts:'Daily volunteer assignments and doctor coverage.',messages:'Original source messages and the decisions made on each claim.',trace:'Actual model requests, responses, token counts and decision audit.',reports:'Download the plan, source evidence and full trace.'};
 const fmt=(x)=>x===null||x===undefined?'Unknown':typeof x==='number'?new Intl.NumberFormat('en-PK',{maximumFractionDigits:3}).format(x):Array.isArray(x)?x.map(v=>typeof v==='object'?JSON.stringify(v):v).join(', '):typeof x==='boolean'?(x?'Yes':'No'):typeof x==='object'?JSON.stringify(x):String(x);
 const title=s=>s.replaceAll('_',' ').replace(/^./,c=>c.toUpperCase());
+const areaName=area=>NAV.find(([id])=>id===area)?.[1]||title(area);
+const fieldLabels={
+  ration_price_per_kg:'Ration price',ration_kg_per_family_day:'Daily ration per family',ration_demand_kg:'Rations required',
+  ration_allocated_kg:'Rations allocated',food_required_cost:'Cost to meet ration demand',people_per_family:'People per family',
+  families:'Displaced families',people:'People',population:'Reported population',amount:'Donor commitment',
+  capacity:'Camp capacity',capacity_kg:'Vehicle payload limit',food_stock_kg:'Ration stock',volunteer_count:'Volunteer count',
+  medicine_requires_power:'Powered cold chain required',delivery_free:'Free delivery',cost_per_trip:'Cost per trip',
+  food_delivery_blocked_days:'Food delivery blackout dates',available_days:'Available dates',spent:'Planned spend',
+};
+const fieldLabel=field=>fieldLabels[field]||title(field);
+const dateFormat=new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'long',timeZone:'UTC'});
+function displayDay(value){
+  if(typeof value!=='string'||!/^\d{2}-\d{2}$|^\d{4}-\d{2}-\d{2}$/.test(value))return fmt(value);
+  const short=value.length===5, date=new Date((short?'2000-':'')+value+'T00:00:00Z');
+  return Number.isNaN(+date)?value:dateFormat.format(date)+(short?' (year unspecified)':' '+date.getUTCFullYear());
+}
+function fieldValue(field,value){
+  if(value==null)return fmt(value);
+  if(['start_date','end_date'].includes(field))return displayDay(value);
+  if(['available_days','food_delivery_blocked_days'].includes(field)&&Array.isArray(value))return value.map(displayDay).join(', ')||'None';
+  if(field==='allowed_areas'&&Array.isArray(value))return value.map(areaName).join(', ');
+  if(field==='releases'&&Array.isArray(value))return value.map(r=>`PKR ${fmt(r.amount)} on ${displayDay(r.date)}`).join(', ')||'None';
+  if(field==='ration_price_per_kg')return `PKR ${fmt(value)}/kg`;
+  if(field.endsWith('_cost')||field.startsWith('funds_')||['amount','total_funds','spent','cost_per_trip','bedding_cost_per_family','medicine_cost_per_person'].includes(field))return 'PKR '+fmt(value);
+  if(field.endsWith('_kg')||field==='ration_kg_per_family_day')return fmt(value)+' kg';
+  return fmt(value);
+}
+function decisionText(decision){
+  if(!decision)return '';
+  const legacy=decision.reason?.match(/^Updated (\w+) from |^Registered [^\s=]+\.(\w+) = /);
+  const field=decision.field||legacy?.[1]||legacy?.[2];
+  if(decision.status!=='accepted'||!field||!Object.hasOwn(decision,'after'))return decision.reason;
+  const subject=decision.entity&&!decision.entity.startsWith('operation:')?` for ${decision.entity.split(':').slice(1).join(':')}`:'';
+  const label=fieldLabel(field)+subject;
+  const after=fieldValue(field,decision.after);
+  const sentence=Object.hasOwn(decision,'before')
+    ? `${label} changed from ${fieldValue(field,decision.before)} to ${after}.`
+    : `${label} recorded as ${after}.`;
+  return sentence+(decision.effective_from?` Effective ${displayDay(decision.effective_from)}.`:'');
+}
+function nextInputs(issues=[]){
+  const prompts=[
+    [/operation dates not established/i,'Share the start and end dates of the five-day operation.'],
+    [/missing families|population cannot be calculated/i,'Share the number of displaced families and either their average family size or a confirmed total headcount.'],
+    [/no camps established|camp.*capacity missing/i,'Share the camp names and the maximum number of people each can shelter.'],
+    [/no donor funds|availability or release dates|allowed purposes|commitment amount/i,'Share each donor’s confirmed amount, what it can pay for, and when funds are available.'],
+    [/daily ration quantity/i,'Share the daily ration allowance in kilograms per family.'],
+    [/price missing.*purchasing/i,'Share the ration price per kilogram and when it applies.'],
+    [/bedding price missing/i,'Share the bedding cost per family.'],
+    [/medicine.*(?:price|cost|weight)|doctor.*(?:unknown|missing)/i,'Share the medicine cost and weight, and the doctor’s hours and dates.'],
+    [/vehicle|cold chain/i,'Share the available vehicles, their payload limits, and any route or cold-chain restrictions.'],
+    [/volunteer|staff|shift/i,'Share volunteer availability, work-hour limits, and the staffing needed per shift.'],
+  ];
+  const unknown=issues.filter(issue=>issue.kind==='unknown');
+  return prompts.filter(([pattern])=>unknown.some(issue=>pattern.test(issue.reason))).map(([,prompt])=>prompt);
+}
 const statusText={valid:'Validated plan',processing:'Processing',needs_review:'Needs review',infeasible_or_violations:'Constraints unmet',failed:'Processing failed',no_plan_change:'No plan change',partially_accepted:'Partially accepted',accepted:'Accepted',rejected:'Rejected',stale:'Stale',irrelevant:'Irrelevant',duplicate:'Duplicate'};
 function Status({value}){let v=value||'not_started';return <Badge className={cn('status-pill',['valid','accepted'].includes(v)?'status-good':['failed','rejected','infeasible_or_violations'].includes(v)?'status-bad':['needs_review','partially_accepted'].includes(v)?'status-warn':'status-neutral')}><span className="status-dot" aria-hidden="true"/>{statusText[v]||title(v)}</Badge>}
 async function api(path,opts){const r=await fetch('/api/'+path,opts);if(!r.ok){let detail;try{detail=(await r.json()).detail}catch{}throw new Error(detail||`Request failed (${r.status})`)}return r.json()}
@@ -54,6 +111,7 @@ function OverviewStatus({plan}){
     highlights.push(issue);
     if(highlights.length===3)break;
   }
+  const missing=nextInputs(plan.issues);
   return <Card className="plan-overview">
     <div className="plan-overview-header">
       <h2>Plan status</h2>
@@ -64,10 +122,14 @@ function OverviewStatus({plan}){
       <ul>{highlights.map(issue=><li key={issue.area}><strong>{title(issue.area)}</strong> {issue.reason}</li>)}</ul>
       <a className="text-link" href="#plan-checks">View all {plan.issues.length} {plan.issues.length===1?'issue':'issues'} <ChevronRight size={13}/></a>
     </div>:<p className="muted-text">No outstanding issues were recorded.</p>}
+    {missing.length>0&&<div className="plan-priority">
+      <h3>What to send next</h3>
+      <ul>{missing.slice(0,3).map(prompt=><li key={prompt}>{prompt}</li>)}</ul>
+    </div>}
   </Card>;
 }
 
-function Overview({s}){const p=s.plan,t=p.summary;const food=p.areas.food.reduce((a,r)=>{const v=a[r.day]||{day:r.day,demand:0,allocated:0};v.demand+=r.demand_kg;v.allocated+=r.allocated_kg;a[r.day]=v;return a},{});return <><OverviewStatus plan={p}/><div className="metric-grid"><Metric label="Displaced families" value={t.families} sub="Resolved source count" icon={Users}/><Metric label="People" value={t.people} sub="Reported / estimated population" icon={HeartPulse}/><Metric label="Relief camps" value={t.camps} sub="From active messages" icon={Tent}/><Metric label="Rations required" value={t.ration_demand_kg} sub="Kilograms across five days" icon={Package}/></div><div className="overview-grid"><Card className="panel"><div className="panel-heading"><div><h3>Camp occupancy</h3><p>Allocated people versus available capacity</p></div><Tent size={20}/></div>{p.areas.shelter.length?p.areas.shelter.map(r=><div key={r.camp} className="occupancy"><div><b>{r.name||r.camp}</b><span>{fmt(r.people)} / {fmt(r.capacity)}</span></div><div className="progress"><span style={{width:`${r.capacity?Math.min(100,r.people/r.capacity*100):0}%`}}/></div><small>{fmt(r.remaining_capacity)} spaces available · {fmt(r.women_children)} women / children</small></div>):<Empty/>}</Card><Card className="panel"><div className="panel-heading"><div><h3>Daily food allocation</h3><p>Demand versus planned supply · kg</p></div><Utensils size={20}/></div><div className="chart">{Object.values(food).length?<ResponsiveContainer width="100%" height="100%"><BarChart data={Object.values(food)}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="hsl(var(--border))"/><XAxis dataKey="day" tick={{fontSize:11,fill:'hsl(var(--muted-foreground))'}}/><YAxis tick={{fontSize:11,fill:'hsl(var(--muted-foreground))'}} width={34}/><Tooltip contentStyle={{background:'hsl(var(--card))',border:'1px solid hsl(var(--border))',borderRadius:10,color:'hsl(var(--foreground))'}}/><Legend wrapperStyle={{fontSize:12}}/><Bar dataKey="demand" fill="#a0b7b0" radius={[4,4,0,0]}/><Bar dataKey="allocated" fill="#087f70" radius={[4,4,0,0]}/></BarChart></ResponsiveContainer>:<Empty/>}</div></Card></div><div className="metric-grid secondary"><Metric label="Funds committed (PKR)" value={t.total_funds} icon={Wallet}/><Metric label="Funds released (PKR)" value={t.funds_released} sub="By the end of the operation" icon={Wallet}/><Metric label="Planned spend (PKR)" value={t.spent} icon={Wallet}/><Metric label="Transport trips" value={t.transport_trips} icon={Truck}/><Metric label="Volunteers" value={t.volunteers} icon={Users}/></div><section id="plan-checks" tabIndex={-1} aria-label="Plan validation"><Issues issues={p.issues} validated={p.status==='valid'}/><ConstraintChecks checks={p.constraint_results}/></section><Card className="panel"><h3>Recent messages</h3>{s.messages.slice(-5).reverse().map(m=><div className="recent" key={m.id}><div><b>{m.sender||'Incoming input'} · #{m.id}</b><p>{m.raw}</p></div><Status value={m.status}/></div>)}</Card></>}
+function Overview({s}){const p=s.plan,t=p.summary;const food=p.areas.food.reduce((a,r)=>{const v=a[r.day]||{day:r.day,demand:0,allocated:0};v.demand+=r.demand_kg;v.allocated+=r.allocated_kg;a[r.day]=v;return a},{});return <><OverviewStatus plan={p}/><div className="metric-grid"><Metric label="Displaced families" value={t.families} sub="Resolved source count" icon={Users}/><Metric label="People" value={t.people} sub="Reported / estimated population" icon={HeartPulse}/><Metric label="Relief camps" value={t.camps} sub="From active messages" icon={Tent}/><Metric label="Rations required" value={t.ration_demand_kg} sub="Kilograms across five days" icon={Package}/></div><div className="overview-grid"><Card className="panel"><div className="panel-heading"><div><h3>Camp occupancy</h3><p>Allocated people versus available capacity</p></div><Tent size={20}/></div>{p.areas.shelter.length?p.areas.shelter.map(r=><div key={r.camp} className="occupancy"><div><b>{r.name||r.camp}</b><span>{fmt(r.people)} / {fmt(r.capacity)}</span></div><div className="progress"><span style={{width:`${r.capacity?Math.min(100,r.people/r.capacity*100):0}%`}}/></div><small>{fmt(r.remaining_capacity)} spaces available · {fmt(r.women_children)} women / children</small></div>):<Empty/>}</Card><Card className="panel"><div className="panel-heading"><div><h3>Daily food allocation</h3><p>Demand versus planned supply · kg</p></div><Utensils size={20}/></div><div className="chart">{Object.values(food).length?<ResponsiveContainer width="100%" height="100%"><BarChart data={Object.values(food)}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="hsl(var(--border))"/><XAxis dataKey="day" tick={{fontSize:11,fill:'hsl(var(--muted-foreground))'}}/><YAxis tick={{fontSize:11,fill:'hsl(var(--muted-foreground))'}} width={34}/><Tooltip contentStyle={{background:'hsl(var(--card))',border:'1px solid hsl(var(--border))',borderRadius:10,color:'hsl(var(--foreground))'}}/><Legend wrapperStyle={{fontSize:12}}/><Bar dataKey="demand" fill="#a0b7b0" radius={[4,4,0,0]}/><Bar dataKey="allocated" fill="#087f70" radius={[4,4,0,0]}/></BarChart></ResponsiveContainer>:<Empty/>}</div></Card></div><div className="metric-grid secondary"><Metric label="Funds committed (PKR)" value={t.total_funds} icon={Wallet}/><Metric label="Funds released (PKR)" value={t.funds_released} sub="By the end of the operation" icon={Wallet}/><Metric label="Planned spend (PKR)" value={t.spent} icon={Wallet}/><Metric label="Transport trips" value={t.transport_trips} icon={Truck}/><Metric label="Volunteers" value={t.volunteers} icon={Users}/></div><section id="plan-checks" tabIndex={-1} aria-label="Plan validation"><Issues issues={p.issues} validated={p.status==='valid'}/><ConstraintChecks checks={p.constraint_results}/></section><Card className="panel"><h3>Recent messages</h3>{s.messages.slice(-5).reverse().map(m=><div className="recent" key={m.id}><div><b>{m.sender||'Unknown sender'} · #{m.id}</b><p>{m.raw}</p></div><Status value={m.status}/></div>)}</Card></>}
 
 function ConstraintChecks({checks=[]}){
   if(!checks.length)return null;
@@ -114,8 +176,8 @@ function Area({s,area}){
     {rules.length>0&&<Table rows={rules} columns={['id','value','evidence','message_id']} label="Constraints"/>}
   </>;
 }
-function MessageList({messages}){const [filter,setFilter]=useState('all'),[q,setQ]=useState('');return <><div className="filters"><label className="search"><Search size={16}/><input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search original messages"/></label><select value={filter} onChange={e=>setFilter(e.target.value)} aria-label="Message status"><option value="all">All statuses</option>{[...new Set(messages.map(m=>m.status))].map(v=><option key={v}>{v}</option>)}</select></div>{messages.filter(m=>(filter==='all'||m.status===filter)&&JSON.stringify(m).toLowerCase().includes(q.toLowerCase())).slice().reverse().map(m=><Card key={m.id} className="message-card"><div className="message-meta"><div><b>{m.sender||'Input'} · #{m.id}</b><p>{m.date||'Date not provided'}</p></div><Status value={m.status}/></div><pre className="raw">{m.raw}</pre><details><summary>Claim decisions ({m.decisions.length})</summary>{m.decisions.map((d,i)=><div className="decision" key={i}><Status value={d.status}/><p>{d.reason}</p>{d.evidence&&<small>Source: {d.evidence}</small>}</div>)}</details></Card>)}{!messages.length&&<Empty text="Upload the first message pack to begin."/>}</>}
-function Trace({runs}){const total=runs.reduce((n,r)=>n+(r.usage?.total_tokens||0),0),missing=runs.reduce((n,r)=>n+(r.usage?.unreported_calls||0),0);return <><div className="metric-grid"><Metric label="Model calls" value={runs.reduce((n,r)=>n+r.calls.length,0)} icon={Activity}/><Metric label="Reported tokens" value={total} sub={missing?`${missing} calls missing usage`:'Actual provider usage'} icon={Database}/><Metric label="Runs" value={runs.length} icon={Radio}/><Metric label="Last duration (s)" value={runs.at(-1)?.duration_seconds} icon={Clock3}/></div>{runs.slice().reverse().map(r=><Card className="trace-card" key={r.id}><div className="message-meta"><div><h3>Run #{r.id} · {title(r.type)}</h3><p>{r.duration_seconds}s · {r.calls.length} calls · {fmt(r.usage?.total_tokens)} reported tokens {r.usage?.unreported_calls?'(partial)':''}</p></div><Status value={r.status}/></div><p className="muted-text">Affected: {r.affected.join(', ')||'none'}</p>{r.calls.map(c=><details key={c.number} className="call"><summary><span>Call {c.number} · {c.area} · {c.model}</span><span>{c.usage?`${fmt(c.usage.total_tokens)} tokens`:'Usage unavailable'}</span></summary><div className="call-body"><p>Input: {fmt(c.usage?.prompt_tokens)} · Output: {fmt(c.usage?.completion_tokens)} · Duration: {fmt(c.duration_seconds)}s</p>{c.error&&<p className="error">{c.error}</p>}<h4>Actual input</h4><pre>{JSON.stringify(c.input,null,2)}</pre><h4>Actual output</h4><pre>{JSON.stringify(c.output,null,2)}</pre></div></details>)}<details><summary>Deterministic decisions and errors</summary><pre>{JSON.stringify(r.decisions,null,2)}</pre></details></Card>)}</>}
+function MessageList({messages}){const [filter,setFilter]=useState('all'),[q,setQ]=useState('');return <><div className="filters"><label className="search"><Search size={16}/><input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search original messages"/></label><select value={filter} onChange={e=>setFilter(e.target.value)} aria-label="Message status"><option value="all">All statuses</option>{[...new Set(messages.map(m=>m.status))].map(v=><option key={v}>{v}</option>)}</select></div>{messages.filter(m=>(filter==='all'||m.status===filter)&&JSON.stringify(m).toLowerCase().includes(q.toLowerCase())).slice().reverse().map(m=><Card key={m.id} className="message-card"><div className="message-meta"><div><b>{m.sender||'Unknown sender'} · #{m.id}</b><p>{m.date?displayDay(m.date):'Date not provided'}</p></div><Status value={m.status}/></div><pre className="raw">{m.raw}</pre><details><summary>Claim decisions ({m.decisions.length})</summary>{m.decisions.map((d,i)=><div className="decision" key={i}><Status value={d.status}/><p>{decisionText(d)}</p>{d.evidence&&<small>Source: {d.evidence}</small>}</div>)}</details></Card>)}{!messages.length&&<Empty text="Upload the first message pack to begin."/>}</>}
+function Trace({runs}){const total=runs.reduce((n,r)=>n+(r.usage?.total_tokens||0),0),missing=runs.reduce((n,r)=>n+(r.usage?.unreported_calls||0),0);return <><div className="metric-grid"><Metric label="Model calls" value={runs.reduce((n,r)=>n+r.calls.length,0)} icon={Activity}/><Metric label="Reported tokens" value={total} sub={missing?`${missing} calls missing usage`:'Actual provider usage'} icon={Database}/><Metric label="Runs" value={runs.length} icon={Radio}/><Metric label="Last duration (s)" value={runs.at(-1)?.duration_seconds} icon={Clock3}/></div>{runs.slice().reverse().map(r=><Card className="trace-card" key={r.id}><div className="message-meta"><div><h3>Run #{r.id} · {title(r.type)}</h3><p>{r.duration_seconds}s · {r.calls.length} calls · {fmt(r.usage?.total_tokens)} reported tokens {r.usage?.unreported_calls?'(partial)':''}</p></div><Status value={r.status}/></div><p className="muted-text"><b>Plan sections changed</b> · {r.affected.map(areaName).join(', ')||'None'}</p>{r.calls.map(c=><details key={c.number} className="call"><summary><span>Call {c.number} · {c.area} · {c.model}</span><span>{c.usage?`${fmt(c.usage.total_tokens)} tokens`:'Usage unavailable'}</span></summary><div className="call-body"><p>Input: {fmt(c.usage?.prompt_tokens)} · Output: {fmt(c.usage?.completion_tokens)} · Duration: {fmt(c.duration_seconds)}s</p>{c.error&&<p className="error">{c.error}</p>}<h4>Actual input</h4><pre>{JSON.stringify(c.input,null,2)}</pre><h4>Actual output</h4><pre>{JSON.stringify(c.output,null,2)}</pre></div></details>)}<details><summary>Deterministic decisions and errors</summary><pre>{JSON.stringify(r.decisions,null,2)}</pre></details></Card>)}</>}
 function Reports({s}){return <><Card className="panel"><h3>Export complete report</h3><p className="muted-text">No additional AI calls. Includes plan, messages, decisions and complete trace.</p><div className="report-grid">{[['pdf','PDF report','Printable operation report'],['json','JSON data','Machine-readable complete state'],['txt','TXT trace','Judging submission · all model calls']].map(([f,n,d])=><a key={f} href={'/api/export?format='+f} className="report-link"><FileDown size={24}/><div><b>{n}</b><small>{d}</small></div><ArrowUpRight size={16}/></a>)}</div></Card><h3 className="section-title">Plan version history</h3><Table rows={s.history.map(p=>({version:p.version,parent_version:p.parent_version,status:p.status,generated_at:p.generated_at,issues:p.issues.length}))}/>{s.last_valid&&s.last_valid.version!==s.plan?.version&&<Card className="panel"><h3>Historical last valid plan</h3><p>Version {s.last_valid.version} is outdated under current facts. Do not treat it as current.</p><details><summary>View snapshot</summary><pre>{JSON.stringify(s.last_valid,null,2)}</pre></details></Card>}</>}
 const attentionStatuses=['failed','rejected','needs_review','partially_accepted'];
 
@@ -127,14 +189,18 @@ function LatestInput({submission,latest,messages,plan,elapsed}){
       : <><span className="input-progress"><RefreshCw className="animate-spin" size={14} aria-hidden="true"/><Status value="processing"/></span><span className="input-elapsed" aria-hidden="true">{elapsed}s</span></>;
   }else if(latest){
     const message=messages.find(m=>attentionStatuses.includes(m.status))||messages[0];
-    const decision=message?.decisions.find(d=>attentionStatuses.includes(d.status))||message?.decisions[0];
-    const hasPlanIssue=message?.status==='accepted'&&['needs_review','infeasible_or_violations'].includes(latest.status)&&plan?.issues.length>0;
-    const status=hasPlanIssue?latest.status:message?.status||latest.status;
-    const reason=hasPlanIssue?plan.issues[0].reason:decision?.reason||latest.decisions[0]?.reason;
+    const decisions=message?.decisions||[];
+    const decision=decisions.find(d=>attentionStatuses.includes(d.status))
+      ||decisions.find(d=>d.status==='accepted'&&Object.hasOwn(d,'before'))
+      ||decisions[0];
+    const status=message?.status||latest.status;
+    const reason=decisionText(decision)||latest.decisions[0]?.reason;
     result=<><Status value={status}/>{reason&&<p>{reason}</p>}</>;
   }
+  const prompt=nextInputs(plan?.issues)[0];
   return <div className="latest-input" role="status" aria-live="polite">
-    {result&&<><h4>Latest input</h4><div className="latest-input-result">{result}</div></>}
+    {result&&<div className="latest-input-result"><h4>Latest message</h4>{result}</div>}
+    {plan&&<div className="latest-input-result"><h4>Plan status</h4><Status value={plan.status}/>{prompt&&<p>{prompt}</p>}</div>}
   </div>;
 }
 
@@ -156,39 +222,42 @@ function RunDetails({run,changes,onNavigate}){
   return <details className="run-summary" key={run.id}>
     <summary>Run details</summary>
     <p>Run #{run.id} · {run.duration_seconds}s · {run.calls.length} calls · {counts}</p>
-    <p>Affected: {run.affected.join(', ')||'none'}</p>
-    {changes.map(c=><div key={c.field} className="change"><b>{title(c.field)}</b><span>{fmt(c.before)} → {fmt(c.after)}</span></div>)}
+    <p><b>Plan sections changed</b> · {run.affected.map(areaName).join(', ')||'None'}</p>
+    {changes.map(c=><div key={c.field} className="change"><b>{fieldLabel(c.field)}</b><span>{fieldValue(c.field,c.before)} → {fieldValue(c.field,c.after)}</span></div>)}
     <button className="text-link" onClick={()=>onNavigate('trace')}>Inspect full trace <ChevronRight size={13}/></button>
   </details>;
 }
 
-function MessagePanel({latest,messages,changes,plan,submission,elapsed,onNavigate,onClose,headingRef,children}){
+function MessagePanel({latest,messages,history,changes,plan,submission,elapsed,onNavigate,onClose,onNewChat,canStartChat,headingRef,children}){
   const feed=useRef(null);
-  useEffect(()=>{feed.current.scrollTop=0},[submission,latest?.id]);
+  const pending=Boolean(submission);
+  useEffect(()=>{if(pending)feed.current.scrollTop=0},[pending]);
   return <aside id="incoming-panel" className="message-panel" aria-labelledby="incoming-heading" onKeyDown={e=>{
     if(e.key==='Escape'){e.stopPropagation();onClose()}
   }}>
     <div className="panel-top">
       <div className="panel-icon"><MessagesSquare size={19}/></div>
       <h3 id="incoming-heading" tabIndex={-1} ref={headingRef}>Incoming messages</h3>
-      <button onClick={onClose} aria-label="Close message panel"><X size={18}/></button>
+      <button type="button" className="new-chat-button" onClick={onNewChat} disabled={!canStartChat}><MessageSquarePlus size={15}/> New chat</button>
+      <button type="button" className="panel-close-button" onClick={onClose} aria-label="Close message panel"><X size={18}/></button>
     </div>
     <LatestInput submission={submission} latest={latest} messages={messages} plan={plan} elapsed={elapsed}/>
     <div className="panel-feed" ref={feed}>
-      {submission
-        ? <div className="chat-bubble"><small>{submission.file?'Uploaded file':'Original message'}</small><MessageText text={submission.content}/></div>
-        : <>
+      {submission&&<div className="chat-bubble"><small>{submission.file?'Uploaded file':'Original message'}</small><MessageText text={submission.content}/></div>}
             {latest&&<RunDetails key={latest.id} run={latest} changes={changes} onNavigate={onNavigate}/>}
-            {messages.map(m=><div key={m.id} className="chat-entry">
-              <div className="chat-bubble"><small>{m.sender&&m.sender!=='unknown'?m.sender:'Original message'}</small><MessageText text={m.raw}/></div>
+            {history.map(m=><div key={m.id} className="chat-entry">
+              <div className="chat-bubble"><small>{m.sender||'Unknown sender'}</small><MessageText text={m.raw}/></div>
               <details className="chat-response">
                 <summary>Message decisions <Status value={m.status}/></summary>
-                {m.decisions.slice(0,4).map((d,i)=><p key={i}>{d.reason}</p>)}
+                {m.decisions.slice(0,4).map((d,i)=><p key={i}>{decisionText(d)}</p>)}
                 {m.decisions.length>4&&<button className="text-link" onClick={()=>onNavigate('messages')}>View all decisions</button>}
               </details>
             </div>)}
-            {!latest&&<div className="assistant-note"><Info size={17}/><p>Paste an original English or Roman Urdu message, or upload a TXT pack.</p></div>}
-          </>}
+            {!latest&&!submission&&<div className="assistant-note"><Info size={17}/><div>
+              <p>Paste a message in English or Roman Urdu, or upload a TXT pack.</p>
+              {plan&&<p>Messages in this chat update your current relief plan.</p>}
+              <button type="button" className="text-link" onClick={()=>onNavigate('messages')}>View message history <ChevronRight size={13}/></button>
+            </div></div>}
     </div>
     {children}
   </aside>;
@@ -201,11 +270,13 @@ function App(){
   const [nav,setNav]=useState(false);
   const [dark,setDark]=useState(()=>localStorage.getItem('relief-theme')==='dark');
   const [text,setText]=useState('');
+  const [chatId,setChatId]=useState(()=>localStorage.getItem('reliefops-active-chat'));
   const [submission,setSubmission]=useState(null);
   const [elapsed,setElapsed]=useState(0);
   const [err,setErr]=useState('');
   const [health,setHealth]=useState(null);
   const file=useRef(null);
+  const composer=useRef(null);
   const running=useRef(false);
   const revision=useRef(0);
   const heading=useRef(null);
@@ -288,6 +359,17 @@ function App(){
     panelToggle.current?.focus({preventScroll:true});
   }
 
+  function startChat(){
+    if(running.current)return;
+    if(text.trim()&&!window.confirm('Discard the unsent message and start a new chat?'))return;
+    const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
+    localStorage.setItem('reliefops-active-chat',id);
+    setChatId(id);
+    setText('');
+    setSubmission(null);
+    composer.current?.focus({preventScroll:true});
+  }
+
   function closeNav(){
     setNav(false);
     menuToggle.current?.focus({preventScroll:true});
@@ -308,7 +390,7 @@ function App(){
       const opts=isText
         ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:body})}
         : {method:'POST',body};
-      const data=await api('messages',opts);
+      const data=await api(chatId?`messages?chat_id=${encodeURIComponent(chatId)}`:'messages',opts);
       setS(data);
       setSubmission(null);
       if(isText&&data.latest_run?.status==='failed')setText(body);
@@ -331,8 +413,11 @@ function App(){
   }
 
   const p=s?.plan;
-  const latest=s?.latest_run;
-  const recent=s?.messages.filter(m=>m.run_id===latest?.id)||[];
+  const chatRuns=s?.runs.filter(run=>(run.chat_id??null)===chatId)||[];
+  const latest=chatRuns.at(-1);
+  const chatRunIds=new Set(chatRuns.map(run=>run.id));
+  const chatMessages=s?.messages.filter(message=>chatRunIds.has(message.run_id))||[];
+  const recent=chatMessages.filter(message=>message.run_id===latest?.id);
   const pageTitle=NAV.find(n=>n[0]===page)?.[1];
   return <div className="app">
     <a className="skip-link" href="#main-content">Skip to main content</a>
@@ -406,12 +491,14 @@ function App(){
             :<Area key={page} s={s} area={page}/>}
         </main>
         {panel&&<MessagePanel
-          latest={latest} messages={recent} changes={s?.changes||[]} plan={p}
-          submission={submission} elapsed={elapsed} onNavigate={navigate} onClose={closePanel} headingRef={panelHeading}
+          latest={latest} messages={recent} history={chatMessages.slice(-30).reverse()}
+          changes={latest?.id===s?.latest_run?.id?s?.changes||[]:[]} plan={p}
+          submission={submission} elapsed={elapsed} onNavigate={navigate} onClose={closePanel}
+          onNewChat={startChat} canStartChat={Boolean(s)&&!busy} headingRef={panelHeading}
         >
           <form className="composer" onSubmit={e=>{e.preventDefault();if(text.trim())submit(text)}}>
             <label htmlFor="incoming">Original message</label>
-            <textarea id="incoming" placeholder="Paste a new message or the original pack..." value={text} onChange={e=>setText(e.target.value)} disabled={busy}/>
+            <textarea ref={composer} id="incoming" placeholder="Paste a new message or the original pack..." value={text} onChange={e=>setText(e.target.value)} disabled={busy}/>
             <div>
               <Button variant="outline" type="button" onClick={()=>file.current?.click()} disabled={busy} aria-label="Upload text file"><Upload size={16}/></Button>
               <Button type="submit" disabled={busy||!text.trim()}>Process <Send size={15}/></Button>

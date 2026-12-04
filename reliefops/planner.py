@@ -5,6 +5,7 @@ from decimal import Decimal, ROUND_FLOOR
 from math import ceil, floor, isfinite
 import re
 from .grounding import blocked_vehicle_types, record_supported_population, vehicle_type
+from .calendar_dates import date_order, includes_day, nearest_year
 from .rules import applies_on, bound, selected_rules, compare, validate_rules, compile_linear
 from .schema import AREAS, Rule
 try:
@@ -27,27 +28,35 @@ def time_str(x): return f'{x//60:02}:{x%60:02}'
 
 def dates(start,end,duration):
     if not start: return []
-    short=len(start)==5
-    first=date.fromisoformat('2000-'+start if short else start)
+    start_yearless=len(start)==5
+    end_dated=bool(end and len(end)==10)
+    if start_yearless and end_dated:
+        first=nearest_year(start,date.fromisoformat(end))
+    else:
+        first=date.fromisoformat('2000-'+start if start_yearless else start)
     if end:
-        last=date.fromisoformat('2000-'+end if len(end)==5 else end)
-        if short and last<first: last=last.replace(year=2001)
+        last=nearest_year(end,first) if len(end)==5 else date.fromisoformat(end)
         count=(last-first).days+1
         if duration is not None and count!=duration: raise ValueError('operation dates and duration disagree')
     else: count=int(duration or 0)
     if count!=5: raise ValueError('operation must cover five days')
-    return [(first+timedelta(days=i)).strftime('%m-%d' if short else '%Y-%m-%d') for i in range(count)]
+    return [(first+timedelta(days=i)).strftime('%m-%d' if start_yearless and not end_dated else '%Y-%m-%d') for i in range(count)]
 
 class Facts:
     def __init__(self,records): self.records=[r for r in records if r['status'] in ('active','scheduled','historical')]
-    def entity(self,id,day=None):
+    def effective_records(self,id,day=None):
         out={}
         for r in self.records:
             if r['entity']!=id: continue
-            if day is not None and r.get('effective_from') and r['effective_from']>day: continue
+            start=r.get('effective_from')
+            if day is not None and start and date_order(start,day)>0: continue
             if day is None and r['status']=='historical': continue
-            out[r['field']]=r['value']
+            previous=out.get(r['field'],{}).get('effective_from')
+            if day is not None and start and previous and date_order(start,previous)<0: continue
+            out[r['field']]=r
         return out
+    def entity(self,id,day=None):
+        return {field:r['value'] for field,r in self.effective_records(id,day).items()}
     def group(self,prefix,day=None):
         return {id:self.entity(id,day) for id in dict.fromkeys(r['entity'] for r in self.records) if id.startswith(prefix+':')}
 
@@ -78,7 +87,7 @@ class Ledger:
                 releases=None
             self.releases[id]=releases or []
             if not f.get('allowed_areas'): issue('budget',f'{id}: allowed purposes missing','unknown')
-    def released(self,id,day): return sum((money(r['amount']) for r in self.releases[id] if r['date']<=day),Decimal(0))
+    def released(self,id,day): return sum((money(r['amount']) for r in self.releases[id] if date_order(r['date'],day)<=0),Decimal(0))
     def balance(self,id,day):
         # Reserve all commitments already made, including future spending, when scheduling out of order.
         spent=sum((money(x['spent']) for x in self.entries if x['fund']==id),Decimal(0))
@@ -98,7 +107,7 @@ class Ledger:
         for id,f in self.funds.items():
             for day in self.days:
                 released=self.released(id,day)
-                spent=sum((money(x['spent']) for x in self.entries if x['fund']==id and x['day']<=day),Decimal(0))
+                spent=sum((money(x['spent']) for x in self.entries if x['fund']==id and date_order(x['day'],day)<=0),Decimal(0))
                 entries=[x for x in self.entries if x['fund']==id and x['day']==day]
                 for x in entries or [{'day':day,'fund':id,'area':'none','spent':0}]:
                     known=id in self.known_releases
@@ -146,17 +155,36 @@ def summarize_plan(plan,ledger=None):
     return summary
 
 def normalize_saved_plan(plan):
-    if plan is None or 'funds_released' in plan['summary']:
-        return plan
-    ledger=Ledger(Facts(plan['facts']).group('fund'),plan['days'],lambda *_: None)
-    areas={**plan['areas'],'budget':[
+    if plan is None: return None
+    facts=Facts(plan['facts'])
+    ledger=Ledger(facts.group('fund'),plan['days'],lambda *_: None)
+    camps=facts.group('camp')
+    areas={**plan['areas'],'shelter':[
+        {**row,'capacity':None,'remaining_capacity':None} if camps.get(row['camp'],{}).get('capacity') is None else row
+        for row in plan['areas']['shelter']
+    ],'food':[
+        {**row,'cost':None} if row.get('price') is None else row for row in plan['areas']['food']
+    ],'budget':[
         row if row['fund'] in ledger.known_releases else {**row,'released':None,'balance':None}
         for row in plan['areas']['budget']
     ]}
-    return {**plan,'areas':areas,'summary':summarize_plan(plan,ledger)}
+    summary=plan['summary'] if 'funds_released' in plan['summary'] else summarize_plan(plan,ledger)
+    rule_areas=rule_sections(plan.get('rules',[]))
+    issues=[
+        {**issue,'area':rule_areas.get(issue['reason'].partition(':')[0],'rules')}
+        if issue['area']=='rules' else issue for issue in plan['issues']
+    ]
+    return {**plan,'areas':areas,'summary':summary,'issues':issues}
+
+def rule_sections(rules):
+    return {
+        item['id']:'shifts' if item['value']['table']=='volunteer_hours'
+        else item['value']['table'] if item['value']['table'] in AREAS else 'rules'
+        for item in rules
+    }
 
 def delivery_allowed(day,kind,camp,operation):
-    return kind!='food' or (day not in operation.get('food_delivery_blocked_days',[]) and day not in camp.get('food_delivery_blocked_days',[]))
+    return kind!='food' or not any(includes_day(source.get('food_delivery_blocked_days',[]),day) for source in (operation,camp))
 
 def vehicle_can_access(day,camp_id,camp,vehicle):
     kind=vehicle_type(vehicle.get('type',''))
@@ -168,7 +196,7 @@ def vehicle_can_access(day,camp_id,camp,vehicle):
             and not any(kind==vehicle_type(v) for v in blocked)
             and (allowed is None or any(kind==vehicle_type(v) for v in allowed))
             and (destinations is None or camp_id in destinations)
-            and (days is None or day in days))
+            and (days is None or includes_day(days,day)))
 
 def transport_hold(day,camp,vehicle,kind,unknowns):
     for claim in unknowns:
@@ -177,7 +205,7 @@ def transport_hold(day,camp,vehicle,kind,unknowns):
         area=claim.get('area')
         if claim.get('requirement') or area not in ('transport','medical') or not re.search(r'\b(?:must|may not|cannot|unavailable|broken down|forbidden|prohibited|banned|no .{0,50}(?:may|allowed|permitted)|requires)\b', evidence, re.I):
             continue
-        if claim.get('effective_from') and len(claim['effective_from'])==len(day) and day<claim['effective_from']:
+        if claim.get('effective_from') and date_order(day,claim['effective_from'])<0:
             continue
         if entity.startswith('vehicle:') and entity!=vehicle:
             continue
@@ -216,9 +244,8 @@ def build_plan(records,rules,unknowns=()):
             shelter_rules.append(item)
     families=need(op,'families','shelter'); size=op.get('people_per_family'); people=op.get('population')
     day=days[0] if days else None
-    reported=[r for r in f.records if r['entity']=='operation:main' and r['field']=='population' and
-              (not day and r['status']!='historical' or day and (not r.get('effective_from') or r['effective_from']<=day))]
-    if reported and not record_supported_population(reported[-1]):
+    reported=f.effective_records('operation:main',day).get('population')
+    if reported and not record_supported_population(reported):
         people=None
     if families is not None: families=int(number(families))
     if people is None and size is not None and families is not None: people=ceil(number(size)*families)
@@ -268,6 +295,8 @@ def build_plan(records,rules,unknowns=()):
                 row.update(people=p,families=n,women_children=w);remaining-=n;rem_people-=p;rem_women-=w
         for row,_,_ in rows:
             row['remaining_capacity']=row['capacity']-row['people']; row['separate_section']=bool(op.get('separate_women_children') or camps[row['camp']].get('separate_women_children')); row['other_people']=row['people']-row['women_children']; tables['shelter'].append(row)
+            if camps[row['camp']].get('capacity') is None:
+                row.update(capacity=None,remaining_capacity=None)
         if sum(x['people'] for x in tables['shelter'])!=people or sum(x['families'] for x in tables['shelter'])!=families:
             issue('shelter',f'{people-sum(x["people"] for x in tables["shelter"])} people and {families-sum(x["families"] for x in tables["shelter"])} families remain without a confirmed shelter placement')
         if any(row['separate_section'] for row,_,_ in rows) and op.get('women_children_fraction') is None: issue('shelter','Women/children demographic share unknown','unknown')
@@ -300,7 +329,7 @@ def build_plan(records,rules,unknowns=()):
                 issue('food',f'{day}: price missing; purchasing cannot be confirmed','unknown')
                 for target in targets:
                     demand=float(ration*target['families'])
-                    tables['food'].append({'day':day,'camp':target['camp'],'families':target['families'],'demand_kg':demand,'allocated_kg':0,'price':None,'cost':0,'shortfall_kg':demand})
+                    tables['food'].append({'day':day,'camp':target['camp'],'families':target['families'],'demand_kg':demand,'allocated_kg':0,'price':None,'cost':None,'shortfall_kg':demand})
                 continue
             price=money(number(price)); demand=ration*families
             limit=ledger.available('food',day)/price if price else demand
@@ -336,7 +365,7 @@ def build_plan(records,rules,unknowns=()):
     # Medical supply demand charged once; daily doctor coverage shown separately.
     def doctors_on(day):
         named_doctors={id:d for id,d in f.group('doctor',day).items() if d}
-        available=[{'name':d.get('name',id),'start':d.get('start_time'),'end':d.get('end_time')} for id,d in named_doctors.items() if d.get('available_days') is None or day in d['available_days']]
+        available=[{'name':d.get('name',id),'start':d.get('start_time'),'end':d.get('end_time')} for id,d in named_doctors.items() if d.get('available_days') is None or includes_day(d['available_days'],day)]
         daily=daily_facts[day]
         if not named_doctors and (daily.get('doctor_name') or daily.get('doctor_end_time')):available=[{'name':daily.get('doctor_name'),'start':daily.get('doctor_start_time'),'end':daily.get('doctor_end_time')}]
         return available
@@ -463,7 +492,7 @@ def build_plan(records,rules,unknowns=()):
                 for i,v in enumerate(volunteers):
                     x=model.NewBoolVar(f'x{i}_{j}');var[i,j]=x
                     attr=named.get(v,{})
-                    if attr.get('available_days') is not None and day not in attr['available_days']:model.Add(x==0)
+                    if attr.get('available_days') is not None and not includes_day(attr['available_days'],day):model.Add(x==0)
                     for r in selected_rules(rules,'shifts',row):
                         if r.aggregate=='each' and r.field=='volunteer_gender':
                             try: allowed=compare(attr.get('gender'),r.op,r.value)
@@ -487,7 +516,7 @@ def build_plan(records,rules,unknowns=()):
                 for v in volunteers:
                     if len(row['volunteers'])>=min(lo,hi):break
                     if hours[v]+b-a>maxminutes or any(a<d and c<b for c,d in intervals[v]):continue
-                    if named.get(v,{}).get('available_days') is not None and day not in named[v]['available_days']:continue
+                    if named.get(v,{}).get('available_days') is not None and not includes_day(named[v]['available_days'],day):continue
                     row['volunteers'].append(v);hours[v]+=b-a;intervals[v].append((a,b))
         hours=defaultdict(int)
         for row,a,b,lo,hi in rows:
@@ -500,8 +529,9 @@ def build_plan(records,rules,unknowns=()):
     issues.extend(independent_validation(tables,daily_facts,transport_camps,transport_fleets,funds))
     rule_tables={**tables,'shelter':[{**row,'day':days[0] if days else None} for row in shelter]}
     results=validate_rules(rule_tables,[r for r in rules if r['value']['table']!='shelter']+shelter_rules,days)
+    rule_areas=rule_sections(rules)
     for r in results:
-        if r['status']!='passed': issue('rules',f'{r["rule"]}: {r["reason"]}', 'unknown' if r['status']=='unknown' else 'violation')
+        if r['status']!='passed': issue(rule_areas[r['rule']],f'{r["rule"]}: {r["reason"]}', 'unknown' if r['status']=='unknown' else 'violation')
     for x in unknowns:
         if x.get('requirement')=='first_day_arrival':
             reasons=[]
@@ -527,7 +557,7 @@ def build_plan(records,rules,unknowns=()):
         issue(x.get('area','reading'),x.get('reason','Unresolved claim'),'unknown')
         results.append({'rule':x['id'],'source':x['message_id'],'status':'unknown','reason':x.get('reason','Unresolved claim'),'evidence':x.get('evidence','')})
     if any(not tables[a] for a in AREAS): issue('reading','At least one planning area lacks data','unknown')
-    totals={'families':families,'people':people,'camps':len(camps),'ration_demand_kg':sum(x['demand_kg'] for x in tables['food']),'ration_allocated_kg':sum(x['allocated_kg'] for x in tables['food']),'food_cost':round(sum(x['cost'] for x in tables['food']),2),'bedding_cost':float(bedding_cost) if bedding_cost is not None else None,'medicine_cost':float(medical_cost) if medical_cost is not None else None,'transport_trips':len(tables['transport']),'transport_cost':round(sum(x['cost'] for x in tables['transport']),2),'total_funds':sum(x.get('amount',0) for x in funds.values()),'spent':round(sum(x['spent'] for x in tables['budget']),2),'volunteers':len(volunteers)}
+    totals={'families':families,'people':people,'camps':len(camps),'ration_demand_kg':sum(x['demand_kg'] for x in tables['food']),'ration_allocated_kg':sum(x['allocated_kg'] for x in tables['food']),'food_cost':round(sum(x['cost'] or 0 for x in tables['food']),2),'bedding_cost':float(bedding_cost) if bedding_cost is not None else None,'medicine_cost':float(medical_cost) if medical_cost is not None else None,'transport_trips':len(tables['transport']),'transport_cost':round(sum(x['cost'] for x in tables['transport']),2),'total_funds':None,'spent':round(sum(x['spent'] for x in tables['budget']),2),'volunteers':len(volunteers)}
     for area in AREAS:
         evidence=[r['message_id'] for r in records if r['area'] in (area,'reading') and r['status'] in ('active','historical')]
         decisions.append({'area':area,'source_messages':sorted(set(evidence)),'rule_ids':[r['id'] for r in rules if r['area']==area],'reason':f'{area.title()} plan calculated from active source facts and checked against applicable constraints.','rows':len(tables[area])})
@@ -545,7 +575,7 @@ def independent_validation(tables,daily_facts,transport_camps,transport_fleets,f
     out=[]
     def bad(area,reason): out.append({'area':area,'reason':reason,'kind':'violation'})
     for r in tables['shelter']:
-        if not 0<=r['people']<=r['capacity']:bad('shelter',f'{r["camp"]}: capacity exceeded')
+        if not 0<=r['people']<=(r['capacity'] if r['capacity'] is not None else 0):bad('shelter',f'{r["camp"]}: capacity exceeded')
         if not 0<=r['women_children']<=r['people']:bad('shelter','Invalid separate section size')
     for r in tables['food']:
         if not 0<=r['allocated_kg']<=r['demand_kg']:bad('food','Invalid ration allocation')

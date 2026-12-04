@@ -3,6 +3,7 @@ import re
 from decimal import Decimal
 from datetime import date
 from calendar import month_abbr, month_name
+from .calendar_dates import valid_day
 
 UNVERIFIED_CITATION = 'The extracted citation could not be found in the original message; this claim was not applied'
 
@@ -154,7 +155,8 @@ def stated_day(value, text):
     day=str(stamp.day)
     month=stamp.strftime('%B')
     names=rf'(?:{month}|{month[:3]}\.?)'
-    return bool(re.search(rf'\b(?:0?{day}\s+{names}|{names}\s+0?{day})\b',text,re.I))
+    dates=re.finditer(rf'\b(?:0?{day}\s+{names}|{names}\s+0?{day})\b(?:[, ]+(\d{{4}})\b)?',text,re.I)
+    return any(len(value)==5 or not match[1] or int(match[1])==stamp.year for match in dates)
 
 def normalize_day(value,text):
     if not isinstance(value,str) or not re.fullmatch(r'\d{2}-\d{2}',value):
@@ -174,6 +176,31 @@ def normalize_day(value,text):
 
 MONTHS={name.lower():index for index in range(1,13) for name in (month_name[index],month_abbr[index])}
 NAMED_DAY=re.compile(r'\b(\d{1,2})\s+('+'|'.join(MONTHS)+r')\b(?:\s+(\d{4})\b)?',re.I)
+
+def message_header(raw, suggested_sender='', suggested_date=None):
+    """Recover sender and date when the original message contains a header."""
+    first=next((line.strip() for line in raw.splitlines() if line.strip()),'')
+    date_pattern=rf'(?:\d{{4}}-\d{{2}}-\d{{2}}|\d{{2}}-\d{{2}}|{NAMED_DAY.pattern})'
+    dated=re.match(rf'^(?P<label>[^:–—]{{2,90}}?)\s*(?:[–—,|]|\s-\s)\s*(?P<day>{date_pattern})(?=\s*(?:[:|]|$))',first,re.I)
+    if dated:
+        label=dated['label'].split(',')[0].strip()
+        value=dated['day']
+        named=NAMED_DAY.fullmatch(value)
+        if named:
+            day,month,year=named.groups()
+            value=f'{year}-' if year else ''
+            value+=f'{MONTHS[month.lower()]:02d}-{int(day):02d}'
+        value=normalize_day(value,value)
+        if valid_day(value):
+            return label,value
+    label=re.split(r'[:,]',first,1)[0].strip()
+    role_label=re.fullmatch(r'[\w .&/-]{2,70}',label) and re.search(
+        r'\b(?:supplier|donor|doctor|driver|manager|lead|office|team|partner|foundation|trust|coordinator)\b',label,re.I
+    )
+    grounded=bool(suggested_sender and suggested_sender.strip().casefold()==label.casefold() and label.casefold() not in ('unknown','unknown sender'))
+    has_delimiter=bool(re.search(r'[:,]',first))
+    day=normalize_day(suggested_date,raw)
+    return label if has_delimiter and (role_label or grounded) else '', day if valid_day(day) else None
 
 def quoted_release_schedule(text):
     releases=[]
@@ -296,8 +323,23 @@ def normalize_claim(item, raw, operation_days=()):
         return item
     if item.get('effective_from'):
         item={**item,'effective_from':normalize_day(item['effective_from'],raw)}
+        if not valid_day(item['effective_from']):
+            return {**item,'kind':'unknown','effective_from':None,'reason':'The effective date is unclear. Provide a valid calendar date.'}
+    if item['kind']=='fact' and entity.startswith('vehicle:') and field=='name' and isinstance(value,str):
+        kind=vehicle_type(value)
+        if re.fullmatch(VEHICLES,value.strip(),re.I) and kind==vehicle_type(entity.split(':',1)[1]):
+            if any(vehicle_type(match.group())==kind for match in re.finditer(VEHICLES,evidence,re.I)):
+                return {**item,'field':'type','value':kind}
     if field in ('start_date','end_date'):
-        return {**item,'value':normalize_day(value,evidence)}
+        value=normalize_day(value,evidence)
+        if item['kind']=='fact' and not valid_day(value):
+            return {**item,'kind':'unknown','reason':'The operation date is unclear. Provide a valid calendar date.'}
+        return {**item,'value':value}
+    if field in ('available_days','food_delivery_blocked_days') and isinstance(value,list):
+        value=[normalize_day(day,evidence) for day in value]
+        if item['kind']=='fact' and not all(valid_day(day) for day in value):
+            return {**item,'kind':'unknown','reason':'Provide valid calendar dates for the reported availability or restriction.'}
+        item={**item,'value':value}
     if entity.startswith('fund:') and field in ('available','credit_available') and re.search(r'\bno (?:credit|borrowing)\b',evidence,re.I):
         return {**item,'kind':'fact','field':'credit_available','value':False}
     if entity.startswith('fund:') and field == 'releases' and source_role(raw)=='budget':

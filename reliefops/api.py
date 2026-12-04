@@ -4,6 +4,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from pathlib import Path
+from uuid import UUID
 from starlette.concurrency import run_in_threadpool
 import json,sqlite3,os
 from .service import Service
@@ -16,7 +17,7 @@ def health():return {'status':'ok','model':'openai/gpt-oss-120b','key_configured
 @app.get('/api/state')
 def get_state():return state()
 @app.post('/api/messages')
-async def ingest(request:Request):
+async def ingest(request:Request,chat_id:UUID|None=None):
     try:
         content_type=request.headers.get('content-type','')
         if 'multipart/form-data' in content_type:
@@ -24,7 +25,8 @@ async def ingest(request:Request):
         elif 'application/json' in content_type:raw=(await request.json()).get('text','')
         else:raw=(await request.body()).decode('utf-8-sig')
         if not isinstance(raw,str):raise ValueError('Expected text')
-        s=await run_in_threadpool(Service().ingest,raw)
+        chat={'chat_id':chat_id.hex} if chat_id else {}
+        s=await run_in_threadpool(Service().ingest,raw,**chat)
         await run_in_threadpool(save_reports,s,os.getenv('RELIEFOPS_OUTPUT','data/reports'))
         return s
     except (ValueError,UnicodeError) as e:raise HTTPException(400,str(e))

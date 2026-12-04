@@ -5,8 +5,9 @@ from copy import deepcopy
 from .ai import GroqExtractor
 from .schema import Extraction,Rule,AREAS
 from .planner import build_plan,Facts,hm,normalize_saved_plan,number
+from .calendar_dates import date_order, valid_day
 from .rules import rule_scope, validate_rules
-from .grounding import UNVERIFIED_CITATION, exact_source_quote, expand_shared_fleet_claims, explicit_revision, fact_issue, normalize_claim, normalize_day, record_supported_population, uncovered_requirements
+from .grounding import UNVERIFIED_CITATION, exact_source_quote, expand_shared_fleet_claims, explicit_revision, fact_issue, message_header, normalize_claim, record_supported_population, uncovered_requirements
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -22,7 +23,45 @@ def summary_changes(plan,previous):
         for field,value in plan['summary'].items() if before.get(field)!=value
     ]
 
-DEPENDENCIES={'shelter':{'shelter','food','medical','transport','budget','shifts'},'food':{'food','transport','budget'},'transport':{'transport','budget','medical'},'medical':{'medical','transport','budget','shifts'},'budget':set(AREAS),'shifts':{'shifts'},'reading':set(AREAS)}
+SUMMARY_AREAS={
+    'shelter':('people','families','camps','bedding_cost'),
+    'food':('ration_demand_kg','ration_allocated_kg','food_cost','food_required_cost'),
+    'transport':('transport_trips','transport_cost'),
+    'medical':('medicine_cost',),
+    'budget':('total_funds','funds_released','spent'),
+    'shifts':('volunteers',),
+}
+
+def changed_areas(plan,previous,changes):
+    previous=previous or {}
+    changed_fields={change['field'] for change in changes}
+    def area_issues(candidate,area):
+        return {(issue['kind'],issue['reason']) for issue in candidate.get('issues',[]) if issue['area']==area}
+    return sorted(
+        area for area in AREAS
+        if previous.get('areas',{}).get(area,[])!=plan['areas'][area]
+        or changed_fields.intersection(SUMMARY_AREAS[area])
+        or area_issues(previous,area)!=area_issues(plan,area)
+        or area=='shifts' and previous.get('areas',{}).get('volunteer_hours',[])!=plan['areas']['volunteer_hours']
+    )
+
+def extraction_context(state):
+    entities={}
+    for item in state['facts']:
+        if item['status'] not in ('active','scheduled','historical'):
+            continue
+        # Keep dated versions for updates within the operation. Evidence stays in the audit record.
+        values=entities.setdefault(item['entity'],{}).setdefault(item['field'],[])
+        version=[item['value'],item.get('effective_from'),item.get('date')]
+        while len(version)>1 and version[-1] is None:
+            version.pop()
+        values.append(version)
+    constraints=[
+        {**item['value'],**{field:item[field] for field in ('entity','effective_from','superseded_on') if item.get(field)}}
+        for item in state['rules']
+        if item.get('status')!='superseded' or item.get('superseded_on')
+    ]
+    return {'facts':entities,'rules':constraints,'operation_dates':(state['plan'] or {}).get('days',[])}
 KNOWN_FIELDS={
  'operation':set('start_date end_date duration_days families people_per_family population women_children_fraction family_count_policy ration_kg_per_family_day bedding_cost_per_family medicine_cost_per_person volunteer_count max_work_hours shift_hours open_time close_time min_volunteers_per_shift restricted_funds separate_women_children doctor_end_time doctor_start_time doctor_name medicine_requires_power ration_price_per_kg food_stock_kg food_supply_sufficient food_reserve_fraction bedding_weight_kg medicine_weight_kg delivery_free food_delivery_blocked_days'.split()),
  'camp':set('name capacity allowed_vehicle_types blocked_vehicle_types women_children_capacity separate_women_children minimum_staff route route_closed priority food_delivery_blocked_days'.split()),
@@ -50,7 +89,7 @@ class Service:
         return {
             run['plan_version'] for run in runs
             if run['type']=='initial' and run['status']=='needs_review'
-            and not run['affected'] and run.get('plan_version') is not None
+            and not run['affected'] and not run.get('plan_created') and run.get('plan_version') is not None
         }
 
     @staticmethod
@@ -68,18 +107,33 @@ class Service:
             runs=[json.loads(body) for (body,) in c.execute('SELECT body FROM runs ORDER BY id')]
             empty_versions=self.empty_initial_versions(runs)
             s=self.read_state(c,empty_versions)
+            facts={item['id']:item for item in s['facts']}
+            for message in s['messages']:
+                message['sender'],message['date']=message_header(message['raw'],message.get('sender',''),message.get('date'))
+                for decision in message['decisions']:
+                    fact=facts.get(decision.get('claim'))
+                    if fact and decision.get('status')=='accepted':
+                        for field in ('entity','field','effective_from'):
+                            decision.setdefault(field,fact.get(field))
             s['runs']=runs
             s['history']=[
                 normalize_saved_plan(json.loads(body)) for version,body in c.execute('SELECT id,body FROM plans ORDER BY id')
                 if version not in empty_versions
             ]
+            history={plan['version']:plan for plan in s['history']}
+            for run in runs:
+                plan=history.get(run.get('plan_version'))
+                if plan and 'plan_created' not in run and run['status'] in ('valid','needs_review','infeasible_or_violations'):
+                    previous=history.get(plan.get('parent_version'))
+                    run['affected']=changed_areas(plan,previous,summary_changes(plan,previous))
+            if runs:
+                s['latest_run']=runs[-1]
+                s['affected']=runs[-1]['affected'] if s['plan'] else []
             if s['changes'] and s['plan']:
-                parent=s['plan'].get('parent_version')
-                previous=next((p for p in s['history'] if p['version']==parent),None)
-                s['changes']=summary_changes(s['plan'],previous)
+                s['changes']=summary_changes(s['plan'],history.get(s['plan'].get('parent_version')))
             s['inputs']=[{'run_id':r[0],'raw':r[1],'received_at':r[2]} for r in c.execute('SELECT id,raw,received_at FROM inputs ORDER BY id')]
             return s
-    def ingest(self,raw):
+    def ingest(self,raw,chat_id=None):
         start=time.monotonic(); received=now(); digest=hashlib.sha256(raw.encode()).hexdigest()
         if not raw.strip():raise ValueError('Input is empty')
         if len(raw.encode())>300000:raise ValueError('Input exceeds 300 KB')
@@ -91,6 +145,8 @@ class Service:
             seq=sum(len(run['calls']) for run in runs)
             initial=s['plan'] is None; deadline=start+(120 if initial else 60)
             run={'id':run_id,'type':'initial' if initial else 'update','started_at':received,'calls':[],'decisions':[],'affected':[],'status':'processing'}
+            if chat_id is not None:
+                run['chat_id']=chat_id
             c.execute('INSERT INTO inputs VALUES(?,?,?,?)',(run_id,raw,digest,received))
             if c.execute('SELECT 1 FROM inputs WHERE digest=? AND id<?',(digest,run_id)).fetchone() and any(m.get('digest')==digest and m['status'] not in ('needs_review','failed') for m in s['messages']):
                 run['status']='duplicate';run['decisions'].append({'reason':'Identical input already processed; no model call required'})
@@ -98,7 +154,7 @@ class Service:
                 s['changes']=[];s['affected']=[]
             else:
                 try:
-                    context={'facts':[x for x in s['facts'] if x['status'] in ('active','scheduled')],'rules':s['rules'],'operation_dates':(s['plan'] or {}).get('days',[])}
+                    context=extraction_context(s)
                     feedback=''; extracted=None
                     for attempt in range(2):
                         remain=deadline-time.monotonic()-12
@@ -111,7 +167,7 @@ class Service:
                         except Exception as e:
                             extracted=None;feedback=str(e)[:500];run['decisions'].append({'reason':f'Extraction attempt {attempt+1} failed: {feedback}'})
                     if extracted is None:raise RuntimeError('No verified extraction within call/time budget')
-                    affected=set(); messages=[]
+                    rebuild=False; messages=[]
                     # Resolve explicit operation conflict policies before processing competing counts.
                     policy=Facts(s['facts']).entity('operation:main').get('family_count_policy')
                     for m in extracted.messages:
@@ -123,12 +179,13 @@ class Service:
                                     if not policy or cl.supersedes:
                                         policy=candidate['value']
                     for i,msg in enumerate(extracted.messages):
-                        mid=f'{run_id}.{i+1}';entry={'id':mid,'raw':msg.raw,'sender':msg.sender,'date':normalize_day(msg.date,msg.raw),'digest':digest,'run_id':run_id,'decisions':[]}
+                        sender,message_date=message_header(msg.raw,msg.sender,msg.date)
+                        mid=f'{run_id}.{i+1}';entry={'id':mid,'raw':msg.raw,'sender':sender,'date':message_date,'digest':digest,'run_id':run_id,'decisions':[]}
                         if not msg.claims:
                             reason='No operational facts were confirmed in this message'
                             pending={'id':f'{mid}.0','message_id':mid,'area':'reading','kind':'unknown','evidence':msg.raw,'reason':reason}
                             s['unknowns'].append(pending)
-                            affected.update(DEPENDENCIES['reading'])
+                            rebuild=True
                             entry['decisions'].append({'status':'needs_review','source':mid,'reason':reason})
                             run['decisions'].extend(entry['decisions'])
                         for j,claim in enumerate(expand_shared_fleet_claims(msg.claims)):
@@ -140,22 +197,22 @@ class Service:
                             kind=item['kind']
                             decision={'source':mid,'claim':item['id'],'evidence':item['evidence'],'area':item['area'],'reason':item['reason'],'status':'accepted'}
                             if kind=='irrelevant':decision.update(status='irrelevant',reason=item['reason'] or 'Not relevant to relief planning')
-                            elif kind=='unknown':decision.update(status='needs_review',reason=item['reason'] or 'Unresolved information');s['unknowns'].append({**item,'reason':decision['reason']});affected.update(DEPENDENCIES[item['area']])
+                            elif kind=='unknown':decision.update(status='needs_review',reason=item['reason'] or 'Unresolved information');s['unknowns'].append({**item,'reason':decision['reason']});rebuild=True
                             elif kind=='rule':
                                 decision.update(self.rule(item,s))
                                 if decision['status'] in ('accepted','needs_review'):
-                                    affected.update(DEPENDENCIES[item['area']])
+                                    rebuild=True
                                 if decision['status']=='needs_review':
                                     s['unknowns'].append({**item,'reason':decision['reason']})
                             elif kind=='proposal':
                                 decision.update(self.proposal(item,s));
-                                if decision['status']=='needs_review':s['unknowns'].append({**item,'reason':decision['reason']});affected.update(DEPENDENCIES[item['area']])
+                                if decision['status']=='needs_review':s['unknowns'].append({**item,'reason':decision['reason']});rebuild=True
                             elif kind=='fact':
                                 decision.update(self.fact(item,s,policy,msg.raw))
                                 if decision['status']=='accepted':
-                                    affected.update(DEPENDENCIES[item['area']])
+                                    rebuild=True
                                     s['unknowns']=[u for u in s['unknowns'] if not(u.get('entity')==item['entity'] and u.get('field')==item['field'])]
-                                elif decision['status']=='needs_review':s['unknowns'].append({**item,'reason':decision['reason']});affected.update(DEPENDENCIES[item['area']])
+                                elif decision['status']=='needs_review':s['unknowns'].append({**item,'reason':decision['reason']});rebuild=True
                             entry['decisions'].append(decision);run['decisions'].append(decision)
                         for obligation in uncovered_requirements(msg.raw,entry['decisions'],mid):
                             status='accepted' if obligation.get('requirement') else 'needs_review'
@@ -163,27 +220,25 @@ class Service:
                             entry['decisions'].append(decision)
                             run['decisions'].append(decision)
                             s['unknowns'].append(obligation)
-                            affected.update(DEPENDENCIES[obligation['area']])
+                            rebuild=True
                         statuses={d['status'] for d in entry['decisions']};entry['status']=next(iter(statuses)) if len(statuses)==1 else 'partially_accepted' if statuses else 'needs_review';messages.append(entry)
                     s['messages'].extend(messages)
                     # Mark prior messages whose accepted facts are fully superseded as stale.
                     for m in s['messages']:
                         fs=[x for x in s['facts'] if x['message_id']==m['id']]
                         if fs and all(x['status'] in ('stale','historical') for x in fs) and m['status']=='accepted':m['status']='stale';m['decisions'].append({'status':'stale','reason':'All fact claims superseded by later accepted information'})
-                    if affected:
+                    if rebuild:
                         plan=build_plan(s['facts'],s['rules'],s['unknowns']);plan['version']=c.execute('SELECT COALESCE(MAX(id),0)+1 FROM plans').fetchone()[0];plan['generated_at']=now();plan['parent_version']=(old['plan'] or {}).get('version')
                         if time.monotonic()>deadline:raise TimeoutError('Run exceeded wall-clock limit; candidate not committed')
                         # The full deterministic dependency graph is cheap to recompute. Record actual differences.
                         changes=summary_changes(plan,old['plan'])
-                        for area in AREAS:
-                            prev=(old['plan'] or {}).get('areas',{}).get(area,[])
-                            if prev!=plan['areas'][area]:affected.add(area)
-                        s.update(plan=plan,changes=changes,affected=sorted(affected));
+                        affected=changed_areas(plan,old['plan'],changes)
+                        s.update(plan=plan,changes=changes,affected=affected)
                         if plan['status']=='valid':s['last_valid']=plan
                         c.execute('INSERT INTO plans VALUES(?,?)',(plan['version'],dump(plan)))
-                        run['decisions'].extend(plan['decisions']);run['status']=plan['status']
+                        run.update(status=plan['status'],affected=affected,plan_created=True)
+                        run['decisions'].extend(plan['decisions'])
                     else:s['changes']=[];s['affected']=[];run['status']='no_plan_change'
-                    run['affected']=sorted(affected)
                 except Exception as e:
                     s=old;s['messages'].append({'id':f'{run_id}.0','raw':raw,'sender':'','date':None,'digest':digest,'run_id':run_id,'status':'failed','decisions':[{'reason':str(e)[:800]}]});s['changes']=[];s['affected']=[];run['status']='failed';run['decisions'].append({'reason':str(e)[:800]})
             for i,call in enumerate(run['calls']):call['number']=seq+i+1;call['run_id']=run_id
@@ -224,6 +279,8 @@ class Service:
             rule=Rule.model_validate(item['value'])
         except ValueError as e:
             return {'status':'needs_review','reason':f'Unsupported rule syntax: {str(e)[:300]}'}
+        if rule.effective_to and not valid_day(rule.effective_to):
+            return {'status':'needs_review','reason':'Provide a valid calendar date for the end of this constraint.'}
         scope=rule_scope(rule)
         matching=[
             previous for previous in s['rules']
@@ -243,7 +300,7 @@ class Service:
                 return {'status':'needs_review','reason':'Replacement matches multiple active constraints. Specify which constraint it replaces.'}
             previous=matching[0]
             effective=item.get('effective_from')
-            if effective and previous.get('effective_from') and effective<previous['effective_from']:
+            if effective and previous.get('effective_from') and date_order(effective,previous['effective_from'])<0:
                 return {'status':'needs_review','reason':'Replacement starts before the constraint it replaces.'}
             previous['status']='superseded'
             previous['superseded_by']=item['id']
@@ -276,7 +333,7 @@ class Service:
             if value==prev['value']:return {'status':'duplicate','reason':f'Identical fact already recorded at {prev["id"]}'}
             if field=='families' and policy=='higher':
                 if value<prev['value']:return {'status':'stale','reason':f'Active higher-count rule retains {prev["value"]} rather than {value} (source {prev["message_id"]})'}
-            elif item['date'] and prev['date'] and len(item['date'])==len(prev['date']) and item['date']<prev['date']:
+            elif item['date'] and prev['date'] and date_order(item['date'],prev['date'])<0:
                 return {'status':'stale','reason':f'Older fact conflicts with {prev["id"]}'}
             elif not item['supersedes'] and not(field=='families' and policy=='latest') and not explicit_revision(item,raw):
                 if field=='ration_price_per_kg' and not item.get('effective_from'):
@@ -284,8 +341,8 @@ class Service:
                 return {'status':'needs_review','reason':f'Conflicting {field}; no explicit replacement or applicable conflict policy for {prev["id"]}'}
             if item['effective_from'] and field!='families':prev['status']='historical'
             else:prev['status']='stale'
-            s['facts'].append(item);return {'status':'accepted','reason':f'Updated {field} from {prev["value"]} to {value}; previous evidence {prev["id"]}','before':prev['value'],'after':value}
-        s['facts'].append(item);return {'status':'accepted','reason':f'Registered {item["entity"]}.{field} = {value}','after':value}
+            s['facts'].append(item);return {'status':'accepted','reason':f'Updated {field} from {prev["value"]} to {value}; previous evidence {prev["id"]}','field':field,'entity':item['entity'],'effective_from':item.get('effective_from'),'before':prev['value'],'after':value}
+        s['facts'].append(item);return {'status':'accepted','reason':f'Registered {item["entity"]}.{field} = {value}','field':field,'entity':item['entity'],'effective_from':item.get('effective_from'),'after':value}
     @staticmethod
     def proposal(item,s):
         v=item['value'];f=Facts(s['facts']);fleet=f.group('vehicle');op=f.entity('operation:main')

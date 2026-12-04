@@ -74,6 +74,47 @@ def test_initial(ready):
 def test_price_update(ready):
     service,s=ready;service.extractor=FixtureExtractor([fact('food','operation:main','ration_price_per_kg',125,True)]);new=service.ingest('Synthetic price replacement');assert new['plan']['summary']['food_cost']==10000;assert new['plan']['version']==2;assert len(new['runs'][-1]['calls'])==1;assert new['runs'][-1]['calls'][0]['number']==2
 
+@pytest.mark.parametrize(('start','effective'),[('08-10','2030-08-12'),('2030-08-10','08-12')])
+def test_mixed_date_price_update_identifies_sender_and_changed_sections(tmp_path,start,effective):
+    claims=[claim for claim in base_claims() if claim['field']!='start_date']
+    claims.append(fact('reading','operation:main','start_date',start))
+    service=DocumentedService(tmp_path/'state.sqlite3',FixtureExtractor(claims))
+    service.ingest('Original operation data')
+    service.extractor=FixtureExtractor([fact('food','operation:main','ration_price_per_kg',125,True,effective_from=effective)])
+    updated=service.ingest('Ration Supplier — 11 Aug\n\nNew rate replaces the previous quote.')
+    assert [row['price'] for row in updated['plan']['areas']['food']]==[100,100,125,125,125]
+    assert updated['latest_run']['affected']==['budget','food']
+    message=updated['messages'][-1]
+    assert (message['sender'],message['date'],message['status'])==('Ration Supplier','08-11','accepted')
+    decision=message['decisions'][0]
+    assert (decision['field'],decision['before'],decision['after'],decision['effective_from'])==(
+        'ration_price_per_kg',100,125,effective
+    )
+
+def test_missing_capacity_and_price_stay_unknown(tmp_path):
+    claims=[claim for claim in base_claims() if claim['field'] not in ('capacity','ration_price_per_kg')]
+    claims.append(fact('shelter','camp:beta','capacity',0))
+    service=DocumentedService(tmp_path/'state.sqlite3',FixtureExtractor(claims))
+    updated=service.ingest('One camp has a confirmed zero capacity and one has no capacity figure.')
+    camps={row['camp']:row for row in updated['plan']['areas']['shelter']}
+    assert camps['camp:alpha']['capacity'] is None and camps['camp:alpha']['remaining_capacity'] is None
+    assert camps['camp:alpha']['people']==0 and camps['camp:beta']['capacity']==0
+    assert updated['plan']['summary']['food_cost'] is None
+    assert all(row['price'] is None and row['cost'] is None for row in updated['plan']['areas']['food'])
+
+def test_quoted_generic_vehicle_name_is_recognized_as_type(tmp_path):
+    claims=[claim for claim in base_claims() if not (claim['entity']=='vehicle:carrier' and claim['field']=='type')]
+    for claim in claims:
+        if claim['entity']!='vehicle:carrier':
+            continue
+        claim['entity']='vehicle:truck'
+        if claim['field']=='name':
+            claim.update(value_json='"trucks"',evidence='Three trucks')
+    service=DocumentedService(tmp_path/'state.sqlite3',FixtureExtractor(claims))
+    result=service.ingest('Three trucks are available.')
+    assert result['plan']['status']=='valid'
+    assert all(row['type']=='truck' for row in result['plan']['areas']['transport'])
+
 def test_wrong_proposal(ready):
     service,s=ready;service.extractor=FixtureExtractor([fact('transport','vehicle:carrier','action',{'load_kg':90,'vehicle_type':'truck'},kind='proposal')]);new=service.ingest('Synthetic overload proposal');assert new['messages'][-1]['status']=='rejected';assert '90 kg exceeds maximum 50 kg' in new['messages'][-1]['decisions'][0]['reason'];assert new['plan']['version']==s['plan']['version'];assert new['plan']['status']=='valid'
 
@@ -209,6 +250,33 @@ def test_api_endpoints(tmp_path,monkeypatch):
         assert downloads['json'].json()['plan'] == response.json()['plan']
         assert 'Planned ration cost (PKR): 8,000.00' in downloads['txt'].text
         assert downloads['pdf'].content.startswith(b'%PDF')
+
+def test_chat_ids_keep_submissions_separate_with_shared_plan(ready,tmp_path,monkeypatch):
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from reliefops import api
+
+    original_service, original=ready
+    service=Service(original_service.path,FixtureExtractor([
+        fact('food','operation:main','ration_price_per_kg',125,True),
+    ]))
+    monkeypatch.setattr(api,'Service',lambda:service)
+    monkeypatch.setenv('RELIEFOPS_OUTPUT',str(tmp_path/'exports'))
+    first_chat,second_chat=uuid4().hex,uuid4().hex
+    with TestClient(api.app) as client:
+        first=client.post('/api/messages',params={'chat_id':first_chat},json={'text':'Ration supplier: Ration costs PKR 125 per kg.'})
+        assert first.status_code==200,first.text
+        assert first.json()['latest_run']['chat_id']==first_chat
+        service.extractor=FixtureExtractor([fact('reading','operation:main','greeting',None,kind='irrelevant')])
+        second=client.post('/api/messages',params={'chat_id':second_chat},files={'file':('greeting.txt',b'Hello there','text/plain')})
+        assert second.status_code==200,second.text
+        assert second.json()['latest_run']['chat_id']==second_chat
+        assert second.json()['messages'][-1]['status']=='irrelevant'
+        saved=client.get('/api/state').json()
+        assert [run.get('chat_id') for run in saved['runs']]==[None,first_chat,second_chat]
+        assert [message['run_id'] for message in saved['messages']]==[1,2,3]
+        assert saved['plan']['version']==original['plan']['version']+1
+        assert saved['plan']['summary']['food_cost']==10000
 
 def test_release_date_and_no_cross_pool(ready):
     service,s=ready;service.extractor=FixtureExtractor([fact('budget','fund:food','releases',[{'date':'2030-08-14','amount':20000}])]);new=service.ingest('Synthetic future release');assert new['plan']['status']!='valid';assert all(x['cost']==0 for x in new['plan']['areas']['food'] if x['day']<'2030-08-14');assert not any(x['area']=='food' and x['fund']!='fund:food' and x['spent'] for x in new['plan']['areas']['budget'])

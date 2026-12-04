@@ -1,13 +1,23 @@
 from .schema import Rule
 from collections import defaultdict
 import json
+from .calendar_dates import date_order, includes_day
 import operator
 OPS={'eq':operator.eq,'ne':operator.ne,'lt':operator.lt,'lte':operator.le,'gt':operator.gt,'gte':operator.ge,'in':lambda a,b:a in b,'not_in':lambda a,b:a not in b,'contains':lambda a,b:b in a}
 def compare(a,op,b):
     if a is None: raise ValueError('missing observed value')
     return OPS[op](a,b)
 def matches(row,filters):
-    return all(compare(row.get(f.field),f.op,f.value) for f in filters)
+    for f in filters:
+        observed=row.get(f.field)
+        if f.field=='day' and observed and f.op in ('in','not_in'):
+            matched=includes_day(f.value,observed)
+            if matched!=(f.op=='in'): return False
+        elif f.field=='day' and observed and isinstance(f.value,str) and f.op in ('eq','ne','lt','lte','gt','gte'):
+            if not compare(date_order(observed,f.value),f.op,0): return False
+        elif not compare(observed,f.op,f.value):
+            return False
+    return True
 
 def rule_scope(rule):
     # Keep upper and lower limits independent when a message replaces one bound.
@@ -18,10 +28,10 @@ def rule_scope(rule):
 def applies_on(item,rule,day):
     if item.get('status')=='superseded':
         ends=item.get('superseded_on')
-        if not ends or not day or day>=ends:
+        if not ends or not day or date_order(day,ends)>=0:
             return False
     starts=item.get('effective_from')
-    return not day or ((not starts or day>=starts) and (not rule.effective_to or day<=rule.effective_to))
+    return not day or ((not starts or date_order(day,starts)>=0) and (not rule.effective_to or date_order(day,rule.effective_to)<=0))
 
 def selected_rules(rules,table,row):
     for item in rules:
