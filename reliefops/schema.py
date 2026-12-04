@@ -1,6 +1,7 @@
 from typing import Literal, Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 import json
+from math import isfinite
 AREAS = ('shelter','food','transport','medical','budget','shifts')
 Area = Literal['reading','shelter','food','transport','medical','budget','shifts']
 class Closed(BaseModel):
@@ -17,8 +18,15 @@ class Claim(Closed):
     reason: str
     @field_validator('value_json')
     @classmethod
-    def valid_json(cls,v):
-        json.loads(v, parse_constant=lambda x: (_ for _ in ()).throw(ValueError('Nonfinite JSON')))
+    def valid_json(cls,v,info):
+        if info.data.get('kind') in ('irrelevant','unknown') and v.strip().lower() in ('', 'unknown','unspecified','n/a'):
+            return 'null'
+        def only_finite(text):
+            value=float(text)
+            if not isfinite(value):
+                raise ValueError('Nonfinite JSON number')
+            return value
+        json.loads(v,parse_float=only_finite,parse_constant=only_finite)
         return v
 class Message(Closed):
     raw: str

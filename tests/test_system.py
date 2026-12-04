@@ -5,7 +5,42 @@ import pytest
 from reliefops.schema import Extraction
 from reliefops.service import Service
 from reliefops.reports import text_report,pdf_report,report
-from reliefops.planner import build_plan
+from reliefops.planner import build_plan,normalize_saved_plan
+
+def fixture_evidence(claim):
+    value=json.loads(claim['value_json'])
+    field=claim['field']
+    entity=claim['entity'].split(':',1)[0]
+    if claim['kind']!='fact':
+        return None
+    phrases={
+        'families':f'{value} families confirmed',
+        'population':f'{value} people counted directly',
+        'capacity':f'Camp capacity is {value} people',
+        'women_children_capacity':f'The women and children section holds {value} people',
+        'capacity_kg':f'The vehicle payload limit is {value} kg',
+        'ration_price_per_kg':f'Ration costs PKR {value} per kg',
+    }
+    if field=='ration_price_per_kg' and claim['effective_from']:
+        return phrases[field]+' from '+claim['effective_from']
+    if entity=='fund':
+        if field=='amount':
+            return f'Donor fund commitment is PKR {value}'
+        if field=='available':
+            return 'Fund already released and available now' if value else 'Fund not yet released'
+        if field=='releases':
+            return ' and '.join(f'PKR {row["amount"]} released on {row["date"]}' for row in value)
+    return phrases.get(field)
+
+
+class DocumentedService(Service):
+    def ingest(self,raw):
+        claims=getattr(self.extractor,'claims',[])
+        evidence=[text for claim in claims if (text:=fixture_evidence(claim))]
+        if any(claim['entity'].startswith('fund:') for claim in claims):
+            raw='Finance lead, fixture: '+raw
+        return super().ingest('\n'.join([raw]+evidence))
+
 
 class FixtureExtractor:
     def __init__(self, claims, date=None):
@@ -13,7 +48,7 @@ class FixtureExtractor:
         self.date=date
     def extract(self,raw,context,timeout,trace,feedback=''):
         # Explicitly synthetic provider; never used by the production CLI/API.
-        data={'messages':[{'raw':raw,'sender':'Fixture source','date':self.date,'claims':[{**c,'evidence':raw,'reason':'Synthetic test fixture'} for c in self.claims]}]}
+        data={'messages':[{'raw':raw,'sender':'Fixture source','date':self.date,'claims':[{**c,'evidence':c.get('evidence') or fixture_evidence(c) or raw,'reason':'Synthetic test fixture'} for c in self.claims]}]}
         trace.append({'model':'TEST_FIXTURE_NOT_GROQ','area':'reading','input':{'raw':raw},'output':data,'usage':None,'duration_seconds':0,'error':None})
         return Extraction.model_validate(data)
 
@@ -30,7 +65,7 @@ def base_claims():
 
 @pytest.fixture
 def ready(tmp_path):
-    s=Service(tmp_path/'state.sqlite3',FixtureExtractor(base_claims()));snapshot=s.ingest('Synthetic test pack, not a judging input.');assert snapshot['plan'] is not None, snapshot['latest_run'];assert snapshot['plan']['status']=='valid',snapshot['plan']['issues'];return s,snapshot
+    s=DocumentedService(tmp_path/'state.sqlite3',FixtureExtractor(base_claims()));snapshot=s.ingest('Synthetic test pack, not a judging input.');assert snapshot['plan'] is not None, snapshot['latest_run'];assert snapshot['plan']['status']=='valid',snapshot['plan']['issues'];return s,snapshot
 
 def test_initial(ready):
     _,s=ready;p=s['plan'];assert p['summary']['families']==8;assert p['summary']['people']==32;assert p['summary']['ration_demand_kg']==80;assert p['summary']['food_cost']==8000;assert len(p['days'])==5;assert len(p['areas']['shifts'])==10;assert s['runs'][0]['usage']['unreported_calls']==1
@@ -67,7 +102,7 @@ def test_duplicate(ready):
 
 def test_irrelevant_message_does_not_start_or_change_plan(tmp_path):
     irrelevant=fact('reading','operation:main','irrelevant',None,kind='irrelevant')
-    service=Service(tmp_path/'state.sqlite3',FixtureExtractor([irrelevant]))
+    service=DocumentedService(tmp_path/'state.sqlite3',FixtureExtractor([irrelevant]))
     greeting=service.ingest('Salam')
     assert greeting['plan'] is None
     assert greeting['history']==[]
@@ -90,7 +125,7 @@ def test_irrelevant_message_does_not_start_or_change_plan(tmp_path):
 
 def test_legacy_empty_plan_is_ignored_without_removing_its_audit(tmp_path):
     irrelevant=fact('reading','operation:main','irrelevant',None,kind='irrelevant')
-    service=Service(tmp_path/'state.sqlite3',FixtureExtractor([irrelevant]))
+    service=DocumentedService(tmp_path/'state.sqlite3',FixtureExtractor([irrelevant]))
     greeting=service.ingest('A greeting recorded by the older version')
     plan=build_plan([],[])
     plan.update(version=1,parent_version=None)
@@ -119,7 +154,7 @@ def test_legacy_empty_plan_is_ignored_without_removing_its_audit(tmp_path):
         assert connection.execute('SELECT COUNT(*) FROM plans').fetchone()[0]==2
 
 def test_incomplete_but_relevant_input_creates_a_reviewable_plan(tmp_path):
-    service=Service(tmp_path/'state.sqlite3',FixtureExtractor([
+    service=DocumentedService(tmp_path/'state.sqlite3',FixtureExtractor([
         fact('medical','operation:main','unconfirmed_coverage',None,kind='unknown'),
     ]))
     result=service.ingest('The doctor rota is uncertain and needs review.')
@@ -130,7 +165,7 @@ def test_incomplete_but_relevant_input_creates_a_reviewable_plan(tmp_path):
 def test_api_endpoints(tmp_path,monkeypatch):
     from fastapi.testclient import TestClient
     from reliefops import api
-    service=Service(tmp_path/'api.sqlite3',FixtureExtractor(base_claims()));monkeypatch.setattr(api,'Service',lambda:service);monkeypatch.setenv('RELIEFOPS_OUTPUT',str(tmp_path/'exports'))
+    service=DocumentedService(tmp_path/'api.sqlite3',FixtureExtractor(base_claims()));monkeypatch.setattr(api,'Service',lambda:service);monkeypatch.setenv('RELIEFOPS_OUTPUT',str(tmp_path/'exports'))
     with TestClient(api.app) as client:
         assert client.get('/api/health').status_code==200
         assert client.get('/api/plan').json() is None
@@ -208,7 +243,7 @@ def test_replaced_rule_releases_previously_blocked_shelter(ready):
     assert [result['rule'] for result in updated['plan']['constraint_results']]==[current['id']]
 
 def test_old_supplier_quote_is_stale(tmp_path):
-    service=Service(tmp_path/'state.sqlite3',FixtureExtractor(base_claims(),'2030-08-04'))
+    service=DocumentedService(tmp_path/'state.sqlite3',FixtureExtractor(base_claims(),'2030-08-04'))
     before=service.ingest('Original messages including the current ration quote.')
     service.extractor=FixtureExtractor([
         fact('food','operation:main','ration_price_per_kg',72),
@@ -224,11 +259,12 @@ def test_ration_demand_survives_missing_price(tmp_path):
         if row['field'] in replacements else row
         for row in base_claims() if row['field']!='ration_price_per_kg'
     ]
-    service=Service(tmp_path/'state.sqlite3',FixtureExtractor(claims))
+    service=DocumentedService(tmp_path/'state.sqlite3',FixtureExtractor(claims))
     plan=service.ingest('Saat families hain, aur har family ko roz 3 kilo chahiye.')['plan']
     assert plan['status']=='needs_review'
     assert plan['summary']['ration_demand_kg']==105
     assert plan['summary']['ration_allocated_kg']==0
+    assert plan['summary']['food_cost'] is None
     assert all(row['price'] is None and row['shortfall_kg']==21 for row in plan['areas']['food'])
 
 def test_extractor_retries_misplaced_operation_headcount(tmp_path):
@@ -243,7 +279,7 @@ def test_extractor_retries_misplaced_operation_headcount(tmp_path):
                 assert 'volunteer_count belongs to operation:main' in feedback
                 self.claims=base_claims()
             return super().extract(raw,context,timeout,trace,feedback)
-    service=Service(tmp_path/'state.sqlite3',HeadcountExtractor([]))
+    service=DocumentedService(tmp_path/'state.sqlite3',HeadcountExtractor(base_claims()))
     result=service.ingest('The relief team confirms a volunteer headcount without names.')
     assert result['latest_run']['model_calls']==2
     assert result['plan']['status']=='valid'
@@ -263,3 +299,199 @@ def test_dated_rule_replacement_preserves_earlier_days(ready):
     result=service.ingest('The cap changes to 19 kg from the third day.')
     assert [row['allocated_kg'] for row in result['plan']['areas']['food']]==[13,13,16,16,16]
     assert all(rule['status']=='passed' for rule in result['plan']['constraint_results'])
+
+@pytest.mark.parametrize(('amount','release','expected'),[
+    (None,None,(None,None)),
+    (17000,None,(17000,None)),
+    (0,None,(0,0)),
+    (17000,{'date':'2030-08-16','amount':17000},(17000,0)),
+    (17000,{'date':'2030-08-12','amount':8500},(17000,8500)),
+])
+def test_fund_summary_distinguishes_unknown_from_zero(tmp_path,amount,release,expected):
+    claims=[claim for claim in base_claims() if not claim['entity'].startswith('fund:')]
+    if amount is not None:
+        claims.extend([
+            fact('budget','fund:regional','amount',amount),
+            fact('budget','fund:regional','allowed_areas',['food']),
+        ])
+    if release:
+        claims.append(fact('budget','fund:regional','releases',[release]))
+    service=DocumentedService(tmp_path/'state.sqlite3',FixtureExtractor(claims))
+    plan=service.ingest('Funding reported for the current relief operation.')['plan']
+    assert (plan['summary']['total_funds'],plan['summary']['funds_released'])==expected
+    if amount is not None:
+        assert plan['areas']['budget'][-1]['released']==expected[1]
+        if expected[1] is None:
+            assert plan['areas']['budget'][-1]['balance'] is None
+
+def test_saved_summary_does_not_display_legacy_placeholders():
+    plan=build_plan([],[])
+    legacy={**plan,'summary':{field:(0 if value is None else value) for field,value in plan['summary'].items()}}
+    legacy['summary'].pop('funds_released')
+    updated=normalize_saved_plan(legacy)
+    for field in ('total_funds','funds_released','ration_demand_kg','spent','volunteers','transport_trips'):
+        assert updated['summary'][field] is None
+
+
+def submit_source(path,raw,*claims):
+    extractor=FixtureExtractor([{**claim,'evidence':claim.get('evidence',raw)} for claim in claims])
+    return Service(path,extractor).ingest(raw)
+
+
+def test_semantic_evidence_checks_prevent_mismatched_quantities(ready):
+    service, original=ready
+    result=submit_source(service.path,'District office, notice: Counted 17 families. The shelter capacity is 84 people.',
+        {**fact('shelter','operation:main','families',71,True),'evidence':'17 families'},
+        {**fact('transport','vehicle:carrier','capacity_kg',84,True),'evidence':'shelter capacity is 84 people'})
+    assert result['plan']['summary']['families']==original['plan']['summary']['families']
+    assert not any(f['value'] in (71,84) for f in result['facts'])
+    assert {d['status'] for d in result['messages'][-1]['decisions']}=={'needs_review'}
+
+
+def test_unsupported_donor_does_not_become_spendable_money(ready):
+    service,original=ready
+    result=submit_source(service.path,'Neighbour contact: As stated in a notice, PKR 735,000 from donor Alpine. I cannot provide the original notice.',
+        fact('budget','fund:alpine','amount',735000),
+        fact('budget','fund:alpine','available',True))
+    assert result['plan']['summary']['total_funds']==original['plan']['summary']['total_funds']
+    assert not any(f['entity']=='fund:alpine' for f in result['facts'])
+
+
+def test_revised_count_recalculates_estimates_but_accepts_direct_headcount(tmp_path):
+    path=tmp_path/'state.sqlite3'
+    first=submit_source(path,'District office: Counted 128 families, about 5 people per family.',
+        fact('shelter','operation:main','families',128),
+        fact('shelter','operation:main','people_per_family',5),
+        fact('shelter','operation:main','population',640))
+    assert first['plan']['summary']['people']==640
+    assert not any(f['field']=='population' for f in first['facts'])
+    revised=submit_source(path,'District office: Correction, 137 families confirmed.',
+        fact('shelter','operation:main','families',137,True))
+    assert revised['plan']['summary']['people']==685
+    reported=submit_source(path,'District office: 701 people counted directly.',
+        fact('shelter','operation:main','population',701))
+    assert reported['plan']['summary']['people']==701
+
+
+def test_scoped_truck_ban_keeps_other_vehicles_and_breakdown_stops_trips(ready):
+    service,_=ready
+    service.extractor=FixtureExtractor([
+        fact('transport','vehicle:lorry','type','pickup'),
+        fact('transport','vehicle:lorry','count',2),
+        fact('transport','vehicle:lorry','capacity_kg',35),
+        fact('transport','vehicle:lorry','cost_per_trip',40),
+        fact('transport','vehicle:carrier','available_days',[f'2030-08-{n}' for n in range(10,15)]),
+    ])
+    service.ingest('Extra pickups are confirmed.')
+    blocked=submit_source(service.path,'Transport office: Trucks cannot enter Alpha. Pickups can still enter.',
+        {**fact('transport','camp:alpha','route_closed',True),'evidence':'Trucks cannot enter Alpha'})
+    assert blocked['plan']['areas']['transport']
+    assert {r['type'] for r in blocked['plan']['areas']['transport']}=={'pickup'}
+
+    broken=submit_source(service.path,'Transport office: The Carrier truck has broken down and is unavailable for all operation days.',
+        fact('transport','vehicle:carrier','available',None,kind='unknown'))
+    assert any(f['status']=='active' and f['field']=='available_days' and f['value']==[] for f in broken['facts'])
+    assert not any(r['vehicle']=='vehicle:carrier' for r in broken['plan']['areas']['transport'])
+    assert any('no confirmed route for powered cold-chain medicine' in i['reason'] for i in broken['plan']['issues'])
+
+
+def test_unplaced_demand_and_explicit_blackout_do_not_create_trips(ready):
+    service,_=ready
+    result=submit_source(service.path,'District office: 14 families have arrived and are confirmed.',
+        fact('shelter','operation:main','families',14,True))
+    plan=result['plan']
+    assert plan['summary']['food_required_cost']==14000
+    assert plan['summary']['ration_demand_kg']==140
+    assert any(r['camp']=='unassigned' and r['shortfall_kg']>0 for r in plan['areas']['food'])
+    assert all(r['camp']=='camp:alpha' for r in plan['areas']['transport'])
+    updated=submit_source(service.path,'District office: No ration delivery is permitted on 2030-08-12.',
+        fact('transport','operation:main','delivery_allowed',False,kind='unknown'))
+    assert not any(r['day']=='2030-08-12' and r['cargo']=='food' for r in updated['plan']['areas']['transport'])
+    assert any('delivery is prohibited' in i['reason'] for i in updated['plan']['issues'])
+
+
+def test_legitimate_revision_and_credit_terms_stay_separate(ready):
+    service,_=ready
+    revised=submit_source(service.path,'Ration supplier: From 2030-08-12 onward ration is PKR 140/kg.',
+        fact('food','operation:main','ration_price_per_kg','PKR 140/kg',effective_from='2030-08-12'))
+    assert [row['price'] for row in revised['plan']['areas']['food']]==[100,100,140,140,140]
+    updated=submit_source(service.path,'Finance lead: Only PKR 1,600 released on 2030-08-10; PKR 18,400 released on 2030-08-13. No credit is available.',
+        {**fact('budget','fund:food','releases',[{'date':'2030-08-10','amount':1600},{'date':'2030-08-13','amount':18400}],kind='unknown'),'evidence':'Only PKR 1,600 released on 2030-08-10; PKR 18,400 released on 2030-08-13'},
+        {**fact('budget','fund:food','available',False),'evidence':'No credit is available.'})
+    food=[r for r in updated['plan']['areas']['food'] if r['day']<'2030-08-13']
+    assert sum(r['cost'] for r in food)==1600
+    assert sum(r['allocated_kg'] for r in food)==16
+    assert updated['plan']['summary']['funds_released']==27000
+
+
+def test_raw_release_schedule_survives_null_extraction(ready):
+    service,_=ready
+    changed=submit_source(service.path,
+        'Finance lead: Only PKR 1,300 released by 2030-08-10; remaining PKR 18,700 released on 2030-08-13. No credit is available.',
+        {**fact('budget','fund:food','releases',None,kind='unknown'),'evidence':'Only PKR 1,300 released by 2030-08-10; remaining PKR 18,700 released on 2030-08-13'},
+        {**fact('budget','fund:food','credit_available',None,kind='unknown'),'evidence':'No credit is available.'})
+    first_three=[row for row in changed['plan']['areas']['food'] if row['day']<'2030-08-13']
+    assert sum(row['cost'] for row in first_three)==1300
+    assert sum(row['allocated_kg'] for row in first_three)==13
+    assert changed['plan']['summary']['funds_released']==27000
+
+
+def test_scoped_assignment_cap_keeps_physical_capacity(ready):
+    service,_=ready
+    revised=submit_source(service.path,'Relief office: No more than 28 people may be assigned to Alpha, although its physical capacity is 40.',
+        {**fact('shelter','camp:alpha','capacity',28),'evidence':'No more than 28 people may be assigned to Alpha'})
+    assert revised['plan']['areas']['shelter'][0]['capacity']==40
+    assert revised['plan']['areas']['shelter'][0]['people']==28
+    assert revised['plan']['constraint_results'][0]['status']=='passed'
+    assert revised['plan']['status']=='infeasible_or_violations'
+
+
+def test_untyped_assignment_cap_is_recovered_from_explicit_source(ready):
+    service,_=ready
+    result=submit_source(service.path,'Relief office: At most 24 people may be assigned to Alpha, whose physical capacity is 40.',
+        fact('shelter','camp:ALPHA','capacity_limit',None,kind='unknown'))
+    row=result['plan']['areas']['shelter'][0]
+    assert (row['camp'],row['capacity'],row['people'])==('camp:alpha',40,24)
+    assert result['plan']['constraint_results'][0]['status']=='passed'
+
+
+def test_assignment_limit_is_read_from_source_when_rule_shape_is_unsupported(ready):
+    service,_=ready
+    result=submit_source(service.path,'Relief office: No more than 20 people may be assigned to Alpha at any time.',
+        fact('shelter','camp:alpha','occupancy',{'max_assigned':20},kind='rule'))
+    assert result['plan']['areas']['shelter'][0]['people']==20
+    assert result['plan']['areas']['shelter'][0]['capacity']==40
+    assert result['plan']['constraint_results'][0]['status']=='passed'
+
+
+def test_elliptical_citation_recovers_exact_excerpt_and_invalid_claim_is_held(ready):
+    service,_=ready
+    result=submit_source(service.path,
+        'Transport lead: The carrier truck has no generator and no cold box. Shelter office confirms 9 families.',
+        {**fact('transport','vehicle:carrier','cold_box',False,True),'evidence':'no generator ... no cold box'},
+        {**fact('shelter','operation:main','families',90,True),'evidence':'90 families'})
+    assert result['plan']['summary']['families']==8
+    assert any(f['field']=='cold_box' and f['status']=='active' and f['value'] is False and f['evidence']=='no generator and no cold box' for f in result['facts'])
+    assert any('citation could not be found' in x['reason'] for x in result['unknowns'])
+
+
+def test_shared_trip_limit_is_kept_for_every_listed_vehicle(ready):
+    service,_=ready
+    raw='Transport lead: The carrier truck and auxiliary pickup are listed. Each vehicle may make up to 3 trips per day.'
+    result=submit_source(service.path,raw,
+        {**fact('transport','vehicle:carrier','max_trips_per_day',3,True),'evidence':'Each vehicle may make up to 3 trips per day'},
+        {**fact('transport','vehicle:auxiliary','type','pickup'),'evidence':'auxiliary pickup'})
+    accepted={f['entity']:f['value'] for f in result['facts'] if f['field']=='max_trips_per_day' and f['status']=='active'}
+    assert accepted=={'vehicle:carrier':3,'vehicle:auxiliary':3}
+
+
+def test_missing_mandatory_claim_is_reported_and_first_day_delivery_verified(ready):
+    service,_=ready
+    verified=submit_source(service.path,'Medical lead: Medicines and bedding must arrive on the first operation day.',
+        fact('reading','operation:main','message',None,kind='irrelevant'))
+    assert verified['plan']['constraint_results'][-1]['status']=='passed'
+    flagged=submit_source(service.path,'Transport office: Every truck must follow the new curfew.',
+        fact('reading','operation:main','message',None,kind='irrelevant'))
+    assert flagged['plan']['constraint_results'][-1]['status']=='unknown'
+    assert not flagged['plan']['areas']['transport']
+    assert flagged['plan']['status']!='valid'

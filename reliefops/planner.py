@@ -2,7 +2,9 @@
 from collections import defaultdict
 from datetime import date,timedelta
 from decimal import Decimal, ROUND_FLOOR
-from math import ceil, floor
+from math import ceil, floor, isfinite
+import re
+from .grounding import blocked_vehicle_types, record_supported_population, vehicle_type
 from .rules import applies_on, bound, selected_rules, compare, validate_rules, compile_linear
 from .schema import AREAS, Rule
 try:
@@ -11,7 +13,8 @@ except ImportError:
     cp_model=None
 
 def number(x):
-    if isinstance(x,bool) or not isinstance(x,(int,float)) or x<0: raise ValueError(f'Expected nonnegative number, got {x!r}')
+    if isinstance(x,bool) or not isinstance(x,(int,float)) or x<0 or (isinstance(x,float) and not isfinite(x)):
+        raise ValueError(f'Expected finite nonnegative number, got {x!r}')
     return x
 
 def money(x): return Decimal(str(x))
@@ -52,15 +55,28 @@ class Ledger:
     def __init__(self,funds,days,issue):
         self.funds=funds; self.days=days; self.issue=issue; self.entries=[]
         self.releases={}
+        self.known_releases=set()
         for id,f in funds.items():
-            amount=money(number(f.get('amount',0)))
+            commitment=f.get('amount')
+            amount=money(number(commitment)) if commitment is not None else None
             releases=f.get('releases')
             if releases is None:
-                if f.get('available') is True and days: releases=[{'date':days[0],'amount':float(amount)}]
-                else: releases=[]; issue('budget',f'{id}: availability or release dates unknown','unknown')
-            if sum((money(number(r['amount'])) for r in releases),Decimal(0))>amount:
-                issue('budget',f'{id}: releases exceed commitment'); releases=[]
-            self.releases[id]=releases
+                if amount==0:
+                    releases=[]
+                elif amount is not None and f.get('available') is True and days:
+                    releases=[{'date':days[0],'amount':float(amount)}]
+                else:
+                    issue('budget',f'{id}: availability or release dates unknown','unknown')
+            if releases is not None and amount is not None:
+                if sum((money(number(r['amount'])) for r in releases),Decimal(0))>amount:
+                    issue('budget',f'{id}: releases exceed commitment')
+                    releases=None
+                else:
+                    self.known_releases.add(id)
+            if amount is None:
+                issue('budget',f'{id}: commitment amount unknown','unknown')
+                releases=None
+            self.releases[id]=releases or []
             if not f.get('allowed_areas'): issue('budget',f'{id}: allowed purposes missing','unknown')
     def released(self,id,day): return sum((money(r['amount']) for r in self.releases[id] if r['date']<=day),Decimal(0))
     def balance(self,id,day):
@@ -85,8 +101,92 @@ class Ledger:
                 spent=sum((money(x['spent']) for x in self.entries if x['fund']==id and x['day']<=day),Decimal(0))
                 entries=[x for x in self.entries if x['fund']==id and x['day']==day]
                 for x in entries or [{'day':day,'fund':id,'area':'none','spent':0}]:
-                    out.append({**x,'released':float(released),'balance':float(released-spent),'committed':f.get('amount'),'allowed_areas':f.get('allowed_areas',[])})
+                    known=id in self.known_releases
+                    out.append({**x,'released':float(released) if known else None,'balance':float(released-spent) if known else None,'committed':f.get('amount'),'allowed_areas':f.get('allowed_areas',[])})
         return out
+
+def summarize_plan(plan,ledger=None):
+    """Use saved source facts and allocations to distinguish missing data from zero."""
+    summary={**plan['summary']}
+    facts=Facts(plan['facts'])
+    days=plan['days']
+    areas=plan['areas']
+    if ledger is None:
+        ledger=Ledger(facts.group('fund'),days,lambda *_: None)
+    funds=ledger.funds
+    amounts=[fund.get('amount') for fund in funds.values()]
+    summary['total_funds']=(
+        float(sum((money(amount) for amount in amounts),Decimal(0)))
+        if amounts and all(amount is not None for amount in amounts) else None
+    )
+    release_known=bool(funds and days and ledger.known_releases==set(funds))
+    summary['funds_released']=(
+        float(sum((ledger.released(fund,days[-1]) for fund in funds),Decimal(0))) if release_known else None
+    )
+    if not release_known and summary['spent']==0:
+        summary['spent']=None
+
+    food=areas['food']
+    if not days or {row['day'] for row in food}!=set(days):
+        summary.update(ration_demand_kg=None,ration_allocated_kg=None,food_cost=None,food_required_cost=None)
+    elif any(row.get('price') is None for row in food):
+        summary.update(food_cost=None,food_required_cost=None)
+    else:
+        summary['food_required_cost']=float(sum(money(row['price'])*money(row['demand_kg']) for row in food).quantize(Decimal('.01')))
+
+    if not any(facts.group('camp').values()):
+        summary['camps']=None
+    start=days[0] if days else None
+    operation=facts.entity('operation:main',start)
+    if operation.get('volunteer_count') is None and not any(facts.group('volunteer').values()):
+        summary['volunteers']=None
+    transport_unknown=any(issue['area']=='transport' and issue['kind']=='unknown' for issue in plan['issues'])
+    if not areas['transport'] and (not days or not facts.group('vehicle') or transport_unknown):
+        summary.update(transport_trips=None,transport_cost=None)
+    return summary
+
+def normalize_saved_plan(plan):
+    if plan is None or 'funds_released' in plan['summary']:
+        return plan
+    ledger=Ledger(Facts(plan['facts']).group('fund'),plan['days'],lambda *_: None)
+    areas={**plan['areas'],'budget':[
+        row if row['fund'] in ledger.known_releases else {**row,'released':None,'balance':None}
+        for row in plan['areas']['budget']
+    ]}
+    return {**plan,'areas':areas,'summary':summarize_plan(plan,ledger)}
+
+def delivery_allowed(day,kind,camp,operation):
+    return kind!='food' or (day not in operation.get('food_delivery_blocked_days',[]) and day not in camp.get('food_delivery_blocked_days',[]))
+
+def vehicle_can_access(day,camp_id,camp,vehicle):
+    kind=vehicle_type(vehicle.get('type',''))
+    allowed=camp.get('allowed_vehicle_types')
+    blocked=camp.get('blocked_vehicle_types',[])
+    destinations=vehicle.get('allowed_camps')
+    days=vehicle.get('available_days')
+    return (bool(camp) and not camp.get('route_closed')
+            and not any(kind==vehicle_type(v) for v in blocked)
+            and (allowed is None or any(kind==vehicle_type(v) for v in allowed))
+            and (destinations is None or camp_id in destinations)
+            and (days is None or day in days))
+
+def transport_hold(day,camp,vehicle,kind,unknowns):
+    for claim in unknowns:
+        evidence=claim.get('evidence','')
+        entity=claim.get('entity','')
+        area=claim.get('area')
+        if claim.get('requirement') or area not in ('transport','medical') or not re.search(r'\b(?:must|may not|cannot|unavailable|broken down|forbidden|prohibited|banned|no .{0,50}(?:may|allowed|permitted)|requires)\b', evidence, re.I):
+            continue
+        if claim.get('effective_from') and len(claim['effective_from'])==len(day) and day<claim['effective_from']:
+            continue
+        if entity.startswith('vehicle:') and entity!=vehicle:
+            continue
+        if entity.startswith('camp:') and entity!=camp:
+            continue
+        if kind!='medicine' and re.search(r'\b(?:medicines?|cold (?:box|chain))\b',evidence,re.I) and not re.search(r'\b(?:food|rations?|bedding)\b',evidence,re.I):
+            continue
+        return claim.get('id')
+    return None
 
 def build_plan(records,rules,unknowns=()):
     tables={a:[] for a in AREAS}; tables['volunteer_hours']=[]
@@ -115,6 +215,11 @@ def build_plan(records,rules,unknowns=()):
         if not days or days[0] in applicable:
             shelter_rules.append(item)
     families=need(op,'families','shelter'); size=op.get('people_per_family'); people=op.get('population')
+    day=days[0] if days else None
+    reported=[r for r in f.records if r['entity']=='operation:main' and r['field']=='population' and
+              (not day and r['status']!='historical' or day and (not r.get('effective_from') or r['effective_from']<=day))]
+    if reported and not record_supported_population(reported[-1]):
+        people=None
     if families is not None: families=int(number(families))
     if people is None and size is not None and families is not None: people=ceil(number(size)*families)
     if people is None: issue('shelter','Population cannot be calculated','unknown')
@@ -162,9 +267,10 @@ def build_plan(records,rules,unknowns=()):
                 w=min(rem_women,p,row['women_children_capacity'] if row['women_children_capacity'] is not None else p)
                 row.update(people=p,families=n,women_children=w);remaining-=n;rem_people-=p;rem_women-=w
         for row,_,_ in rows:
-            row['remaining_capacity']=row['capacity']-row['people']; row['separate_section']=bool(op.get('separate_women_children')); row['other_people']=row['people']-row['women_children']; tables['shelter'].append(row)
-        if sum(x['people'] for x in tables['shelter'])!=people or sum(x['families'] for x in tables['shelter'])!=families: issue('shelter','Not all displaced people/families assigned')
-        if op.get('separate_women_children') and op.get('women_children_fraction') is None: issue('shelter','Women/children demographic share unknown','unknown')
+            row['remaining_capacity']=row['capacity']-row['people']; row['separate_section']=bool(op.get('separate_women_children') or camps[row['camp']].get('separate_women_children')); row['other_people']=row['people']-row['women_children']; tables['shelter'].append(row)
+        if sum(x['people'] for x in tables['shelter'])!=people or sum(x['families'] for x in tables['shelter'])!=families:
+            issue('shelter',f'{people-sum(x["people"] for x in tables["shelter"])} people and {families-sum(x["families"] for x in tables["shelter"])} families remain without a confirmed shelter placement')
+        if any(row['separate_section'] for row,_,_ in rows) and op.get('women_children_fraction') is None: issue('shelter','Women/children demographic share unknown','unknown')
         if op.get('women_children_fraction') is not None and sum(x['women_children'] for x in tables['shelter'])!=ceil(people*op['women_children_fraction']): issue('shelter','Women/children allocation incomplete')
     shelter=tables['shelter']; bedding=op.get('bedding_cost_per_family'); bedding_cost=None
     if families is not None and days:
@@ -201,7 +307,10 @@ def build_plan(records,rules,unknowns=()):
             if stock is not None: limit=min(limit,stock)
             allocs=[]
             tiers=defaultdict(list)
-            for target in targets:tiers[camps.get(target['camp'],{}).get('priority',0)].append(target)
+            for target in targets:
+                camp=transport_camps[day].get(target['camp'])
+                if camp and delivery_allowed(day,'food',camp,daily):
+                    tiers[camp.get('priority',0)].append(target)
             tier_alloc={};remaining_limit=max(Decimal(0),limit)
             for priority in sorted(tiers,reverse=True):
                 total=sum((money(ration)*t['families'] for t in tiers[priority]),Decimal(0));take=min(total,remaining_limit)
@@ -211,7 +320,7 @@ def build_plan(records,rules,unknowns=()):
                 needkg=money(ration)*s['families']; row={'day':day,'camp':s['camp'],'families':s['families'],'demand_kg':float(needkg),'price':float(price)}
                 lo,hi=bound(rules,'food',row,'allocated_kg',0,int(needkg))
                 # 0.001 kg precision, equal proportion per camp when limited.
-                alloc=min(needkg,money(hi) if hi<int(needkg) else needkg, tier_alloc[s['camp']]).quantize(Decimal('.001'),rounding=ROUND_FLOOR)
+                alloc=min(needkg,money(hi) if hi<int(needkg) else needkg,tier_alloc.get(s['camp'],Decimal(0))).quantize(Decimal('.001'),rounding=ROUND_FLOOR)
                 if alloc<lo: issue('food',f'{day} {s["camp"]}: minimum allocation unmet')
                 allocs.append((row,alloc))
             for row,alloc in allocs:
@@ -219,7 +328,10 @@ def build_plan(records,rules,unknowns=()):
                 if not ledger.spend('food',day,cost): alloc=Decimal(0);cost=Decimal(0)
                 if stock is not None: stock-=alloc
                 row.update(allocated_kg=float(alloc),cost=float(cost),shortfall_kg=float(money(row['demand_kg'])-alloc)); tables['food'].append(row)
-                if row['shortfall_kg']>0: issue('food',f'{day} {row["camp"]}: ration shortfall {row["shortfall_kg"]} kg')
+                if row['shortfall_kg']>0:
+                    camp=transport_camps[day].get(row['camp'])
+                    reason='; no confirmed delivery destination' if not camp else '; delivery is prohibited and no earlier stock allocation was verified' if not delivery_allowed(day,'food',camp,daily) else ''
+                    issue('food',f'{day} {row["camp"]}: ration shortfall {row["shortfall_kg"]} kg{reason}')
     decisions.append({'reason':'Shortage policy: explicit camp priority tiers first, proportional family ration allocation within equal-priority tiers; dedicated donor pools before shared pools; safety constraints before cost. Explicit supported input rules override defaults.'})
     # Medical supply demand charged once; daily doctor coverage shown separately.
     def doctors_on(day):
@@ -262,19 +374,24 @@ def build_plan(records,rules,unknowns=()):
     def cargo_priority(x):
         day,camp,kind,_=x;c=transport_camps[day].get(camp,{})
         powered=kind=='medicine' and daily_facts[day].get('medicine_requires_power')
-        eligible=sum(1 for v in transport_fleets[day].values() if (c.get('allowed_vehicle_types') is None or v.get('type') in c['allowed_vehicle_types']) and (not powered or (v.get('generator') and v.get('cold_box'))))
+        eligible=sum(1 for v in transport_fleets[day].values() if vehicle_can_access(day,camp,c,v) and (not powered or (v.get('generator') and v.get('cold_box'))))
         return (day,eligible,0 if kind=='medicine' else 1,camp)
     # Most restricted destinations/cargo first, preserving scarce specialized vehicles.
     for day,camp,kind,kg in sorted(cargo,key=cargo_priority):
-        c=transport_camps[day].get(camp,{})
+        c=transport_camps[day].get(camp)
+        if not c:
+            issue('transport',f'{day}: {kg} kg {kind} requires a confirmed delivery destination')
+            continue
+        if not delivery_allowed(day,kind,c,daily_facts[day]):
+            issue('transport',f'{day} {camp}: {kind} delivery prohibited')
+            continue
         powered=kind=='medicine' and daily_facts[day].get('medicine_requires_power')
         options=[]
         for vid,v in transport_fleets[day].items():
             cap=number(v.get('capacity_kg',0));cost=v.get('cost_per_trip');typ=v.get('type')
             if not cap or cost is None or not v.get('count'): continue
-            if c.get('route_closed') or (c.get('allowed_vehicle_types') is not None and typ not in c['allowed_vehicle_types']): continue
-            if v.get('allowed_camps') is not None and camp not in v['allowed_camps']: continue
-            if v.get('available_days') is not None and day not in v['available_days']: continue
+            if not vehicle_can_access(day,camp,c,v): continue
+            if transport_hold(day,camp,vid,kind,unknowns): continue
             if powered and not(v.get('generator') and v.get('cold_box')): continue
             row={'day':day,'camp':camp,'vehicle':vid,'type':typ,'cargo':kind,'capacity_kg':cap,'cost':cost,'generator':v.get('generator',False),'cold_box':v.get('cold_box',False),'start_time':None,'end_time':None,'availability_start':v.get('available_from'),'availability_end':v.get('available_until'),'route':c.get('route')}
             # Enforce row eligibility rules before trip allocation, including allowed sets.
@@ -321,8 +438,7 @@ def build_plan(records,rules,unknowns=()):
         for s in shelter:
             if not s['people']: continue
             camp=transport_camps[medical_day].get(s['camp'],{})
-            allowed=camp.get('allowed_vehicle_types')
-            if camp.get('route_closed') or not any(v.get('count') and v.get('generator') and v.get('cold_box') and (allowed is None or v.get('type') in allowed) and (v.get('allowed_camps') is None or s['camp'] in v['allowed_camps']) and (v.get('available_days') is None or medical_day in v['available_days']) for v in transport_fleets[medical_day].values()):
+            if not any(v.get('count') and v.get('generator') and v.get('cold_box') and vehicle_can_access(medical_day,s['camp'],camp,v) and not transport_hold(medical_day,s['camp'],vid,'medicine',unknowns) for vid,v in transport_fleets[medical_day].items()):
                 issue('transport',f'{s["camp"]}: no confirmed route for powered cold-chain medicine')
     # Shifts: CP-SAT assigns volunteers, respects daily hours, eligibility and shift bounds.
     named=f.group('volunteer'); count=op.get('volunteer_count'); volunteers=list(named)
@@ -386,13 +502,38 @@ def build_plan(records,rules,unknowns=()):
     results=validate_rules(rule_tables,[r for r in rules if r['value']['table']!='shelter']+shelter_rules,days)
     for r in results:
         if r['status']!='passed': issue('rules',f'{r["rule"]}: {r["reason"]}', 'unknown' if r['status']=='unknown' else 'violation')
-    for x in unknowns: issue(x.get('area','reading'),x.get('reason','Unresolved claim'),'unknown')
+    for x in unknowns:
+        if x.get('requirement')=='first_day_arrival':
+            reasons=[]
+            status='passed'
+            for kind in x['cargo']:
+                count=people if kind=='medicine' else families
+                weight=op.get(f'{kind}_weight_kg')
+                if not days or count is None or weight is None:
+                    reasons.append(f'Cannot verify first-day {kind}: date, quantities or cargo weight missing')
+                    if status=='passed':
+                        status='unknown'
+                    continue
+                required=money(count)*money(weight)
+                delivered=sum(money(row['load_kg']) for row in tables['transport'] if row['cargo']==kind and row['day']==days[0])
+                if delivered<required:
+                    status='failed'
+                    reasons.append(f'First-day {kind} delivery covers {delivered} kg of {required} kg required')
+            reason='; '.join(reasons) or 'All required cargo is scheduled on the first operation day'
+            if reasons:
+                issue('transport',reason,'unknown' if status=='unknown' else 'violation')
+            results.append({'rule':x['id'],'source':x['message_id'],'status':status,'reason':reason,'evidence':x['evidence']})
+            continue
+        issue(x.get('area','reading'),x.get('reason','Unresolved claim'),'unknown')
+        results.append({'rule':x['id'],'source':x['message_id'],'status':'unknown','reason':x.get('reason','Unresolved claim'),'evidence':x.get('evidence','')})
     if any(not tables[a] for a in AREAS): issue('reading','At least one planning area lacks data','unknown')
     totals={'families':families,'people':people,'camps':len(camps),'ration_demand_kg':sum(x['demand_kg'] for x in tables['food']),'ration_allocated_kg':sum(x['allocated_kg'] for x in tables['food']),'food_cost':round(sum(x['cost'] for x in tables['food']),2),'bedding_cost':float(bedding_cost) if bedding_cost is not None else None,'medicine_cost':float(medical_cost) if medical_cost is not None else None,'transport_trips':len(tables['transport']),'transport_cost':round(sum(x['cost'] for x in tables['transport']),2),'total_funds':sum(x.get('amount',0) for x in funds.values()),'spent':round(sum(x['spent'] for x in tables['budget']),2),'volunteers':len(volunteers)}
     for area in AREAS:
         evidence=[r['message_id'] for r in records if r['area'] in (area,'reading') and r['status'] in ('active','historical')]
         decisions.append({'area':area,'source_messages':sorted(set(evidence)),'rule_ids':[r['id'] for r in rules if r['area']==area],'reason':f'{area.title()} plan calculated from active source facts and checked against applicable constraints.','rows':len(tables[area])})
-    return {'status':'infeasible_or_violations' if any(x['kind']=='violation' for x in issues) else 'needs_review' if issues else 'valid','days':days,'summary':totals,'areas':tables,'issues':issues,'constraint_results':results,'decisions':decisions,'facts':records,'rules':rules,'solver':'OR-Tools CP-SAT' if cp_model else 'deterministic fallback (OR-Tools unavailable)'}
+    plan={'status':'infeasible_or_violations' if any(x['kind']=='violation' for x in issues) else 'needs_review' if issues else 'valid','days':days,'summary':totals,'areas':tables,'issues':issues,'constraint_results':results,'decisions':decisions,'facts':records,'rules':rules,'solver':'OR-Tools CP-SAT' if cp_model else 'deterministic fallback (OR-Tools unavailable)'}
+    plan['summary']=summarize_plan(plan,ledger)
+    return plan
 
 def valid_doctor_window(window):
     try:
@@ -412,10 +553,11 @@ def independent_validation(tables,daily_facts,transport_camps,transport_fleets,f
         day=r['day']
         v=transport_fleets[day][r['vehicle']];c=transport_camps[day].get(r['camp'],{})
         if not 0<r['load_kg']<=v['capacity_kg']:bad('transport','Vehicle weight limit violated')
-        if c.get('route_closed') or (c.get('allowed_vehicle_types') is not None and r['type'] not in c['allowed_vehicle_types']):bad('transport','Closed or inaccessible route')
+        if not vehicle_can_access(day,r['camp'],c,v):bad('transport','Unknown destination, closed route or unavailable vehicle')
+        if not delivery_allowed(day,r['cargo'],c,daily_facts[day]):bad('transport','Prohibited delivery scheduled')
         if r['cargo']=='medicine' and daily_facts[day].get('medicine_requires_power') and not(v.get('generator') and v.get('cold_box')):bad('transport','Powered cold chain violated')
     for r in tables['budget']:
-        if r['balance']<0 or (r['spent'] and r['area'] not in funds[r['fund']].get('allowed_areas',[])):bad('budget','Restricted donor pool or release violated')
+        if (r['balance'] is not None and r['balance']<0) or (r['spent'] and r['area'] not in funds[r['fund']].get('allowed_areas',[])):bad('budget','Restricted donor pool or release violated')
     busy=defaultdict(list)
     for r in tables['shifts']:
         if len(set(r['volunteers']))!=r['staff'] or r['staff']<r['required']:bad('shifts','Minimum staffing or unique assignment violated')
